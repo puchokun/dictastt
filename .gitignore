@@ -1,0 +1,19 @@
+# Entorno y caché de Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Configuración y credenciales del usuario (nunca al repo)
+keys.env
+config.json
+historial.jsonl
+ultima-grabacion.wav
+
+# Audio local: no publicar grabaciones ni samples con voz real
+*.wav
+
+# Basura del escritorio
+*.tmp
+*.log
+.DS_Store
