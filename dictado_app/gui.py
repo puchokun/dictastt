@@ -21,10 +21,11 @@ from .audio import (
     speak,
     stop_speaking,
 )
-from .backends import ask_llm, ha_say, polish_text, transcribe
+from .backends import ask_llm, ha_say, polish_text, transcribe, unload_whisper_models
 from .desktop import (
     PTT_KEYS,
     _read_socket_command,
+    activate_window_xid,
     borrar_caracteres,
     copy_to_clipboard,
     generar_icono,
@@ -34,7 +35,69 @@ from .desktop import (
     type_text,
 )
 from .history import apply_replacements, historial_add, historial_clear, historial_load
+from .hud import DictationHUD
 from .settings_dialog import open_settings_dialog
+
+
+_MAIN_CSS = b"""
+.dictastt-chat-card {
+    background-color: @theme_base_color;
+    border: 1px solid alpha(@theme_fg_color, 0.14);
+    border-radius: 10px;
+}
+.dictastt-chat-view,
+.dictastt-chat-view text {
+    background-color: transparent;
+}
+.dictastt-chip {
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+}
+.dictastt-mic-btn {
+    border-radius: 10px;
+    font-weight: bold;
+}
+.dictastt-status-bar {
+    padding-top: 6px;
+    border-top: 1px solid alpha(@theme_fg_color, 0.10);
+}
+.dictastt-status-dot {
+    font-size: 11px;
+    color: #7dd3fc;
+}
+.dictastt-status-dot-normal { color: #7dd3fc; }
+.dictastt-status-dot-grabando { color: #ef4444; }
+.dictastt-status-dot-transcribiendo { color: #f59e0b; }
+.dictastt-status-dot-listo { color: #22c55e; }
+.dictastt-shortcut-pill {
+    font-size: 11px;
+    color: alpha(@theme_fg_color, 0.60);
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: alpha(@theme_fg_color, 0.07);
+}
+"""
+
+_main_css_screens = set()
+
+
+def _ensure_main_css(Gtk, widget):
+    screen = widget.get_screen()
+    if screen is None:
+        return
+    key = id(screen)
+    if key in _main_css_screens:
+        return
+    try:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(_MAIN_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        _main_css_screens.add(key)
+    except Exception:
+        pass
 
 
 def format_stt_indicator(cfg):
@@ -57,6 +120,13 @@ def run_gui(cfg, keys):
               "Instala: sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0", file=sys.stderr)
         return 1
 
+    try:
+        GLib.set_prgname("DictaSTT")
+        GLib.set_application_name("DictaSTT")
+        Gdk.set_program_class("DictaSTT")
+    except Exception:
+        pass
+
     class App:
         def __init__(self, cfg, keys):
             self.cfg = cfg
@@ -72,11 +142,23 @@ def run_gui(cfg, keys):
             self._icon_timer = 0
             self._icon_state = "normal"
             self._ptt_stop = None
+            self._open_dialogs = []
+            self._settings_dialog = None
+            self._quitting = False
             self._last = {"texto": "", "chars": 0}   # último texto insertado, para deshacer/repetir
 
             self.win = Gtk.Window(title=i18n.t("app.title"))
-            self.win.set_default_size(560, 640)
+            self.win.set_default_size(540, 620)
             self.win.set_position(Gtk.WindowPosition.CENTER)
+            _ensure_main_css(Gtk, self.win)
+            icon_path = config.ROOT_DIR / "dictado.svg"
+            try:
+                if icon_path.exists():
+                    self.win.set_icon_from_file(str(icon_path))
+                else:
+                    self.win.set_icon_name("audio-input-microphone")
+            except Exception:
+                pass
             self.win.connect("delete-event", self.on_delete)
 
             self.header = Gtk.HeaderBar()
@@ -84,79 +166,72 @@ def run_gui(cfg, keys):
             self.header.set_title(i18n.t("app.title"))
             self.win.set_titlebar(self.header)
 
-            self.btn_new = Gtk.Button(label=i18n.t("btn.new_conversation"))
+            left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            left_box.get_style_context().add_class("linked")
+            self.btn_new = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.BUTTON)
+            self.btn_new.set_tooltip_text(i18n.t("btn.new_conversation"))
             self.btn_new.connect("clicked", self.on_new)
-            self.header.pack_start(self.btn_new)
+            left_box.pack_start(self.btn_new, False, False, 0)
 
-            self.btn_copy_all = Gtk.Button(label=i18n.t("btn.copy_conversation"))
+            self.btn_copy_all = Gtk.Button.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.BUTTON)
             self.btn_copy_all.set_tooltip_text(i18n.t("tooltip.copy_conversation"))
             self.btn_copy_all.connect("clicked", self.on_copy_conversation)
-            self.header.pack_start(self.btn_copy_all)
+            left_box.pack_start(self.btn_copy_all, False, False, 0)
+            self.header.pack_start(left_box)
 
-            self.btn_tts = Gtk.ToggleButton(label="🔊")
-            self.btn_tts.set_tooltip_text(i18n.t("tooltip.tts"))
-            self.btn_tts.set_active(bool(cfg.get("speak_replies")))
-            self.btn_tts.connect("toggled", self.on_tts_toggled)
-            self.header.pack_end(self.btn_tts)
-
-            self.btn_stop_tts = Gtk.Button(label="🔇")
-            self.btn_stop_tts.set_tooltip_text(i18n.t("tooltip.stop_tts"))
-            self.btn_stop_tts.set_sensitive(False)
-            self.btn_stop_tts.connect("clicked", self.stop_tts)
-            self.header.pack_end(self.btn_stop_tts)
-
-            self.btn_web = Gtk.ToggleButton(label="🌐")
-            self.btn_web.set_active(bool(cfg.get("web_search", False)))
-            self.btn_web.connect("toggled", self.on_web_toggled)
-            self.header.pack_end(self.btn_web)
-
-            self.btn_copy = Gtk.ToggleButton(label="📋")
-            self.btn_copy.set_tooltip_text(i18n.t("tooltip.copy"))
-            self.btn_copy.set_active(bool(cfg.get("copy_reply", True)))
-            self.btn_copy.connect("toggled", self.on_copy_toggled)
-            self.header.pack_end(self.btn_copy)
-
-            self.btn_cfg = Gtk.Button(label="⚙")
-            self.btn_cfg.set_tooltip_text(i18n.t("tooltip.settings"))
-            self.btn_cfg.connect("clicked", self.on_settings)
-            self.header.pack_end(self.btn_cfg)
-
-            self.btn_hist = Gtk.Button(label="🕘")
+            right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            right_box.get_style_context().add_class("linked")
+            self.btn_hist = Gtk.Button.new_from_icon_name(
+                "document-open-recent-symbolic", Gtk.IconSize.BUTTON
+            )
             self.btn_hist.set_tooltip_text(i18n.t("tooltip.history"))
             self.btn_hist.connect("clicked", self.on_history)
-            self.header.pack_end(self.btn_hist)
+            right_box.pack_start(self.btn_hist, False, False, 0)
 
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            for side in ("top", "bottom", "start", "end"):
-                getattr(box, f"set_margin_{side}")(12)
+            self.btn_cfg = Gtk.Button.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON)
+            self.btn_cfg.set_tooltip_text(i18n.t("tooltip.settings"))
+            self.btn_cfg.connect("clicked", self.on_settings)
+            right_box.pack_start(self.btn_cfg, False, False, 0)
+            self.header.pack_end(right_box)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(12)
+            box.set_margin_bottom(10)
+            box.set_margin_start(14)
+            box.set_margin_end(14)
             self.win.add(box)
 
-            self.status = Gtk.Label(label=i18n.t("status.ready"), xalign=0)
-            self.status.set_ellipsize(Pango.EllipsizeMode.END)
-            box.pack_start(self.status, False, False, 0)
+            # ---- tarjeta de conversación
+            chat_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            chat_card.get_style_context().add_class("dictastt-chat-card")
+            chat_card.set_vexpand(True)
 
             sw = Gtk.ScrolledWindow()
             sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             sw.set_vexpand(True)
             self.view = Gtk.TextView()
+            self.view.get_style_context().add_class("dictastt-chat-view")
             self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
             self.view.set_editable(False)
             self.view.set_cursor_visible(False)
-            self.view.set_left_margin(6)
-            self.view.set_right_margin(6)
-            self.view.set_pixels_below_lines(2)
+            self.view.set_left_margin(12)
+            self.view.set_right_margin(12)
+            self.view.set_top_margin(10)
+            self.view.set_bottom_margin(10)
+            self.view.set_pixels_above_lines(2)
+            self.view.set_pixels_below_lines(4)
             self.buf = self.view.get_buffer()
             self.buf.create_tag("you", weight=Pango.Weight.BOLD)
             self.buf.create_tag("bot")
-            self.buf.create_tag("sys", style=Pango.Style.ITALIC, foreground="#888")
+            self.buf.create_tag("sys", style=Pango.Style.ITALIC, scale=0.92, foreground="#888")
             sw.add(self.view)
-            box.pack_start(sw, True, True, 0)
+            chat_card.pack_start(sw, True, True, 0)
+            box.pack_start(chat_card, True, True, 0)
 
-            # ---- qué hacer al dictar, a la vista porque se cambia a menudo
-            modo_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            self.lbl_modo = Gtk.Label(label=i18n.t("label.on_dictate"), xalign=0)
-            self.lbl_modo.set_opacity(0.7)
-            modo_box.pack_start(self.lbl_modo, False, False, 0)
+            # ---- selector segmentado de modo
+            modo_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            modo_box.set_homogeneous(True)
+            modo_box.get_style_context().add_class("linked")
             self.modo_btns = {}
             for clave in ("answer", "transcribe", "homeassistant"):
                 b = Gtk.ToggleButton(label=i18n.t(f"mode.{clave}"))
@@ -164,23 +239,96 @@ def run_gui(cfg, keys):
                 b.connect("toggled", self.on_modo, clave)
                 modo_box.pack_start(b, True, True, 0)
                 self.modo_btns[clave] = b
+            self.modo_btns["homeassistant"].set_no_show_all(True)
+            if not config.ha_enabled(self.cfg) and config.mode(self.cfg) == "homeassistant":
+                self.cfg["action"] = "answer"
+                self.cfg["answer_replies"] = True
             box.pack_start(modo_box, False, False, 0)
             self._sync_modo()
 
+            # ---- chips rápidos de opciones
+            chips_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.btn_tts = Gtk.ToggleButton(label=i18n.t("chip.tts"))
+            self.btn_tts.get_style_context().add_class("dictastt-chip")
+            self.btn_tts.set_tooltip_text(i18n.t("tooltip.tts"))
+            self.btn_tts.set_active(bool(cfg.get("speak_replies")))
+            self.btn_tts.connect("toggled", self.on_tts_toggled)
+            chips_box.pack_start(self.btn_tts, False, False, 0)
+
+            self.btn_stop_tts = Gtk.Button(label="🔇")
+            self.btn_stop_tts.get_style_context().add_class("dictastt-chip")
+            self.btn_stop_tts.get_style_context().add_class("destructive-action")
+            self.btn_stop_tts.set_tooltip_text(i18n.t("tooltip.stop_tts"))
+            self.btn_stop_tts.set_sensitive(False)
+            self.btn_stop_tts.set_no_show_all(True)
+            self.btn_stop_tts.hide()
+            self.btn_stop_tts.connect("clicked", self.stop_tts)
+            chips_box.pack_start(self.btn_stop_tts, False, False, 0)
+
+            self.btn_web = Gtk.ToggleButton(label=i18n.t("chip.web"))
+            self.btn_web.get_style_context().add_class("dictastt-chip")
+            self.btn_web.set_active(bool(cfg.get("web_search", False)))
+            self.btn_web.connect("toggled", self.on_web_toggled)
+            chips_box.pack_start(self.btn_web, False, False, 0)
+
+            self.btn_copy = Gtk.ToggleButton(label=i18n.t("chip.copy"))
+            self.btn_copy.get_style_context().add_class("dictastt-chip")
+            self.btn_copy.set_tooltip_text(i18n.t("tooltip.copy"))
+            self.btn_copy.set_active(bool(cfg.get("copy_reply", True)))
+            self.btn_copy.connect("toggled", self.on_copy_toggled)
+            chips_box.pack_start(self.btn_copy, False, False, 0)
+            box.pack_start(chips_box, False, False, 0)
+
+            # ---- botón principal de grabación
             self.btn_mic = Gtk.Button(label=i18n.t("btn.speak"))
-            self.btn_mic.set_size_request(-1, 56)
+            self.btn_mic.get_style_context().add_class("dictastt-mic-btn")
+            self.btn_mic.set_size_request(-1, 50)
             self._set_mic_button(False)
             self.btn_mic.connect("clicked", lambda *_: self.toggle())
             box.pack_start(self.btn_mic, False, False, 0)
 
-            self.hint = Gtk.Label(label=i18n.t("hint.shortcut"), xalign=0)
-            self.hint.set_line_wrap(True)
-            self.hint.set_opacity(0.6)
-            box.pack_start(self.hint, False, False, 0)
+            # ---- barra de estado inferior
+            status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            status_bar.get_style_context().add_class("dictastt-status-bar")
+            self.status_dot = Gtk.Label(label="●")
+            self.status_dot.get_style_context().add_class("dictastt-status-dot")
+            self.status_dot.get_style_context().add_class("dictastt-status-dot-normal")
+            status_bar.pack_start(self.status_dot, False, False, 0)
+
+            self.status = Gtk.Label(label=i18n.t("status.ready"), xalign=0)
+            self.status.set_ellipsize(Pango.EllipsizeMode.END)
+            self.status.set_hexpand(True)
+            status_bar.pack_start(self.status, True, True, 0)
+
+            self.hint = Gtk.Label(label=i18n.t("hint.shortcut_short"))
+            self.hint.set_tooltip_text(i18n.t("hint.shortcut"))
+            self.hint.get_style_context().add_class("dictastt-shortcut-pill")
+            status_bar.pack_end(self.hint, False, False, 0)
+            box.pack_start(status_bar, False, False, 0)
+
+            self.hud = DictationHUD(
+                Gtk, Gdk, GLib, Pango, self.cfg,
+                on_start=self.toggle,
+                on_stop=self._stop_recording,
+                on_cancel=self._cancelar_grabacion,
+                on_stop_tts=self.stop_tts,
+                on_position_changed=lambda: config.save_config(self.cfg),
+                on_context_menu=self._show_hud_menu,
+            )
 
             self._apply_i18n()
-            self.win.show_all()
             self._setup_tray()
+            box.show_all()
+            self.header.show_all()
+            if self.cfg.get("start_minimized", False):
+                if self.indicator is not None:
+                    self.status.set_text("En la bandeja · Ctrl+Alt+D para dictar")
+                else:
+                    self.win.show_all()
+                    self.win.iconify()
+            else:
+                self.win.show_all()
+            self.hud.apply_config(preview=False)
             self.win.connect("window-state-event", self.on_window_state)
             self.win.connect("key-press-event", self.on_key)
             self._start_socket()
@@ -265,6 +413,13 @@ def run_gui(cfg, keys):
             txt = i18n.t("btn.stop" if recording else "btn.speak")
             self.btn_mic.set_label(txt)
             self.btn_mic.get_child().set_markup(f'<span size="large">{GLib.markup_escape_text(txt)}</span>')
+            ctx = self.btn_mic.get_style_context()
+            if recording:
+                ctx.remove_class("suggested-action")
+                ctx.add_class("destructive-action")
+            else:
+                ctx.remove_class("destructive-action")
+                ctx.add_class("suggested-action")
 
         def _update_stt_indicator(self):
             """Actualiza el subtítulo de la cabecera y el tooltip de la bandeja con el STT activo."""
@@ -279,6 +434,9 @@ def run_gui(cfg, keys):
                     pass
             return False
 
+        def _mode_badge(self, cfg=None):
+            return i18n.t(f"mode.{config.mode(cfg or self.cfg)}")
+
         def _apply_i18n(self):
             """Aplica el idioma activo a los controles principales de la ventana y la bandeja."""
             self.MODOS = {
@@ -290,18 +448,20 @@ def run_gui(cfg, keys):
             self.win.set_title(title)
             self.header.set_title(title)
             self._update_stt_indicator()
-            self.btn_new.set_label(i18n.t("btn.new_conversation"))
-            self.btn_copy_all.set_label(i18n.t("btn.copy_conversation"))
+            self.btn_new.set_tooltip_text(i18n.t("btn.new_conversation"))
             self.btn_copy_all.set_tooltip_text(i18n.t("tooltip.copy_conversation"))
+            self.btn_tts.set_label(i18n.t("chip.tts"))
             self.btn_tts.set_tooltip_text(i18n.t("tooltip.tts"))
             self.btn_stop_tts.set_tooltip_text(i18n.t("tooltip.stop_tts"))
             web_name = "SearXNG" if self.cfg.get("web_search_backend") == "searxng" else "OpenRouter"
+            self.btn_web.set_label(i18n.t("chip.web"))
             self.btn_web.set_tooltip_text(i18n.t("tooltip.web", backend=web_name))
+            self.btn_copy.set_label(i18n.t("chip.copy"))
             self.btn_copy.set_tooltip_text(i18n.t("tooltip.copy"))
             self.btn_cfg.set_tooltip_text(i18n.t("tooltip.settings"))
             self.btn_hist.set_tooltip_text(i18n.t("tooltip.history"))
-            self.lbl_modo.set_text(i18n.t("label.on_dictate"))
-            self.hint.set_text(i18n.t("hint.shortcut"))
+            self.hint.set_text(i18n.t("hint.shortcut_short"))
+            self.hint.set_tooltip_text(i18n.t("hint.shortcut"))
             for clave, boton in self.modo_btns.items():
                 boton.set_label(i18n.t(f"mode.{clave}"))
                 boton.set_tooltip_text(i18n.t(f"mode.{clave}.tip"))
@@ -310,6 +470,7 @@ def run_gui(cfg, keys):
             for key, item in getattr(self, "_tray_items", {}).items():
                 item.set_label(i18n.t(key))
             self._set_mic_button(self.rec is not None)
+            self.hud.apply_i18n()
             return False
 
         MODOS = {"answer": "Responder (LLM)", "transcribe": "Solo texto",
@@ -317,7 +478,7 @@ def run_gui(cfg, keys):
 
         def _set_modo(self, clave, avisar=True):
             """Cambia y guarda el modo. No hace nada si ya estaba puesto."""
-            if clave not in self.MODOS or config.mode(self.cfg) == clave:
+            if clave not in config.available_modes(self.cfg) or config.mode(self.cfg) == clave:
                 return False
             self.cfg["action"] = clave
             self.cfg["answer_replies"] = clave == "answer"   # compatibilidad
@@ -332,10 +493,18 @@ def run_gui(cfg, keys):
         def _sync_modo(self):
             """Pone los botones y el menú de la bandeja de acuerdo con la config."""
             self._updating_modo = True
+            ha_on = config.ha_enabled(self.cfg)
+            if not ha_on and config.mode(self.cfg) == "homeassistant":
+                self.cfg["action"] = "answer"
+                self.cfg["answer_replies"] = True
             actual = config.mode(self.cfg)
             for clave, boton in getattr(self, "modo_btns", {}).items():
+                if clave == "homeassistant":
+                    boton.set_visible(ha_on)
                 boton.set_active(clave == actual)
             for clave, item in getattr(self, "_tray_modo_items", {}).items():
+                if clave == "homeassistant":
+                    item.set_visible(ha_on)
                 item.set_active(clave == actual)
             self._updating_modo = False
             return False
@@ -349,9 +518,10 @@ def run_gui(cfg, keys):
             self._set_modo(clave)
 
         def _build_modo_menu(self):
-            """Submenú de la bandeja con los tres modos, en radio."""
+            """Submenú de la bandeja con los modos disponibles, en radio."""
             menu = Gtk.Menu()
             self._tray_modo_items = {}
+            ha_on = config.ha_enabled(self.cfg)
             grupo = None
             for clave, texto in self.MODOS.items():
                 item = Gtk.RadioMenuItem(label=texto)
@@ -361,15 +531,35 @@ def run_gui(cfg, keys):
                     item.join_group(grupo)
                 item.set_active(config.mode(self.cfg) == clave)
                 item.connect("activate", lambda _i, c=clave: self._set_modo(c))
+                if clave == "homeassistant":
+                    item.set_no_show_all(True)
+                    item.set_visible(ha_on)
                 menu.append(item)
                 self._tray_modo_items[clave] = item
             menu.show_all()
             return menu
 
+        # ---- seguimiento de diálogos abiertos para cerrar limpio
+        def _register_dialog(self, dlg):
+            if dlg not in self._open_dialogs:
+                self._open_dialogs.append(dlg)
+
+        def _unregister_dialog(self, dlg):
+            try:
+                self._open_dialogs.remove(dlg)
+            except ValueError:
+                pass
+
+        def _finish_quit(self):
+            if Gtk.main_level() > 0:
+                Gtk.main_quit()
+            return Gtk.main_level() > 1
+
         # ---- diccionario propio e historial
         def _edit_replacements(self, etiqueta=None):
             """Editor del diccionario: una regla por línea, «como se oye = como se escribe»."""
-            dlg = Gtk.Dialog(title=i18n.t("dict.title"), transient_for=self.win, modal=True)
+            parent = self._settings_dialog or self.win
+            dlg = Gtk.Dialog(title=i18n.t("dict.title"), transient_for=parent, modal=True)
             dlg.add_button(i18n.t("settings.cancel"), Gtk.ResponseType.CANCEL)
             dlg.add_button(i18n.t("settings.save"), Gtk.ResponseType.OK)
             dlg.set_default_response(Gtk.ResponseType.OK)
@@ -391,10 +581,14 @@ def run_gui(cfg, keys):
             sw.add(tv)
             area.pack_start(sw, True, True, 0)
             dlg.show_all()
-            resp = dlg.run()
-            texto = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
-            dlg.destroy()
-            if resp != Gtk.ResponseType.OK:
+            self._register_dialog(dlg)
+            try:
+                resp = dlg.run()
+                texto = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            finally:
+                self._unregister_dialog(dlg)
+                dlg.destroy()
+            if resp != Gtk.ResponseType.OK or self._quitting:
                 return False
             pares = []
             for linea in texto.splitlines():
@@ -462,27 +656,39 @@ def run_gui(cfg, keys):
             dlg.show_all()
             if len(store):
                 view.get_selection().select_path(Gtk.TreePath.new_first())
-            while True:
-                resp = dlg.run()
-                if resp != Gtk.ResponseType.OK:
+            self._register_dialog(dlg)
+            resp = Gtk.ResponseType.CLOSE
+            try:
+                while True:
+                    resp = dlg.run()
+                    if resp != Gtk.ResponseType.OK:
+                        break
+                    modelo, it = view.get_selection().get_selected()
+                    if it is None:
+                        break
+                    copy_to_clipboard(modelo[it][2])
+                    self.status.set_text(i18n.t("history.copied"))
                     break
-                modelo, it = view.get_selection().get_selected()
-                if it is None:
-                    break
-                copy_to_clipboard(modelo[it][2])
-                self.status.set_text(i18n.t("history.copied"))
-                break
-            if resp == Gtk.ResponseType.REJECT:
-                historial_clear()
-                store.clear()
-                self.status.set_text(i18n.t("history.cleared"))
-            dlg.destroy()
+                if resp == Gtk.ResponseType.REJECT:
+                    historial_clear()
+                    store.clear()
+                    self.status.set_text(i18n.t("history.cleared"))
+            finally:
+                self._unregister_dialog(dlg)
+                dlg.destroy()
             return False
 
         # ---- icono de la bandeja según el estado
         def _set_icon(self, estado):
             """Rojo grabando · ámbar transcribiendo · verde un momento al terminar."""
             self._icon_state = estado
+            dot = getattr(self, "status_dot", None)
+            if dot is not None:
+                ctx = dot.get_style_context()
+                for st in ("normal", "grabando", "transcribiendo", "listo"):
+                    ctx.remove_class(f"dictastt-status-dot-{st}")
+                if estado in ("normal", "grabando", "transcribiendo", "listo"):
+                    ctx.add_class(f"dictastt-status-dot-{estado}")
             if estado != "listo" and self._icon_timer:
                 GLib.source_remove(self._icon_timer)
                 self._icon_timer = 0
@@ -518,6 +724,63 @@ def run_gui(cfg, keys):
             return False
 
         # ---- tray
+        def _sync_hud_tray(self):
+            item = getattr(self, "_tray_hud_item", None)
+            if item is None:
+                return False
+            self._updating_hud_tray = True
+            try:
+                item.set_active(bool(self.cfg.get("hud_enabled", True)))
+            finally:
+                self._updating_hud_tray = False
+            return False
+
+        def set_hud_visible(self, visible):
+            visible = bool(visible)
+            self.cfg["hud_enabled"] = visible
+            config.save_config(self.cfg)
+            self._sync_hud_tray()
+            if visible:
+                self.hud.apply_config(preview=not self.cfg.get("hud_always_visible", False))
+            else:
+                self.hud.hide(force=True)
+            return False
+
+        def _on_tray_hud_toggled(self, item):
+            if getattr(self, "_updating_hud_tray", False):
+                return
+            self.set_hud_visible(item.get_active())
+
+        def _show_hud_menu(self, event):
+            menu = Gtk.Menu()
+            grupo = None
+            actual = config.mode(self.cfg)
+            for clave in config.available_modes(self.cfg):
+                item = Gtk.RadioMenuItem(label=i18n.t(f"mode.{clave}"))
+                if grupo is None:
+                    grupo = item
+                else:
+                    item.join_group(grupo)
+                item.set_active(actual == clave)
+                item.connect(
+                    "toggled",
+                    lambda it, c=clave: self._set_modo(c) if it.get_active() else None,
+                )
+                menu.append(item)
+            menu.append(Gtk.SeparatorMenuItem())
+            open_item = Gtk.MenuItem(label=i18n.t("hud.menu.open"))
+            open_item.connect("activate", lambda *_: self.show())
+            menu.append(open_item)
+            hide_item = Gtk.MenuItem(label=i18n.t("hud.menu.hide"))
+            hide_item.connect("activate", lambda *_: self.set_hud_visible(False))
+            menu.append(hide_item)
+            menu.show_all()
+            self._hud_menu = menu
+            try:
+                menu.popup_at_pointer(event)
+            except Exception:
+                menu.popup(None, None, None, None, event.button, event.time)
+
         def _build_tray_menu(self):
             menu = Gtk.Menu()
             self._tray_items = {}
@@ -531,6 +794,12 @@ def run_gui(cfg, keys):
                 item.connect("activate", handler)
                 menu.append(item)
                 self._tray_items[key] = item
+            hud_item = Gtk.CheckMenuItem(label=i18n.t("tray.show_hud"))
+            hud_item.set_active(bool(self.cfg.get("hud_enabled", True)))
+            hud_item.connect("toggled", self._on_tray_hud_toggled)
+            menu.append(hud_item)
+            self._tray_hud_item = hud_item
+            self._tray_items["tray.show_hud"] = hud_item
             sub = Gtk.MenuItem(label=i18n.t("tray.on_dictate"))
             sub.set_submenu(self._build_modo_menu())
             menu.append(sub)
@@ -545,18 +814,30 @@ def run_gui(cfg, keys):
 
         def _setup_tray(self):
             self.indicator = None
+            self._app_indicator_cls = None
+            ind = None
             try:
                 gi.require_version("AyatanaAppIndicator3", "0.1")
                 from gi.repository import AyatanaAppIndicator3 as AppIndicator3
-                self.indicator = AppIndicator3.Indicator.new(
+                ind = AppIndicator3.Indicator.new(
                     "dictado", "audio-input-microphone",
                     AppIndicator3.IndicatorCategory.APPLICATION_STATUS)
-                self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
-                self.indicator.set_menu(self._build_tray_menu())
+                if hasattr(ind, "set_title"):
+                    ind.set_title("DictaSTT")
+                ind.set_menu(self._build_tray_menu())
+                ind.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+                self.indicator = ind
+                self._app_indicator_cls = AppIndicator3
                 self._set_icon("normal")  # también con AppIndicator, no solo StatusIcon
                 return
-            except Exception:
-                pass
+            except Exception as e:
+                if ind is not None:
+                    try:
+                        ind.set_status(AppIndicator3.IndicatorStatus.PASSIVE)
+                    except Exception:
+                        pass
+                print(f"[dictado] AppIndicator3 no disponible ({e}); usando StatusIcon",
+                      file=sys.stderr)
             try:
                 self.indicator = Gtk.StatusIcon.new_from_icon_name("audio-input-microphone")
                 self.indicator.set_tooltip_text(i18n.t("app.title"))
@@ -576,11 +857,64 @@ def run_gui(cfg, keys):
             if self._confirm_quit():
                 self.quit()
 
+        def _server_timestamp(self):
+            ts = int(Gtk.get_current_event_time() or 0)
+            if ts:
+                return ts
+            gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                try:
+                    gi.require_version("GdkX11", "3.0")
+                    from gi.repository import GdkX11
+                    return int(GdkX11.x11_get_server_time(gdk_win) or 0)
+                except Exception:
+                    pass
+            return 0
+
+        def _ensure_foreground(self):
+            if self.win.get_visible() and not self.win.is_active():
+                ts = self._server_timestamp()
+                if ts:
+                    self.win.present_with_time(ts)
+                gdk_win = self.win.get_window()
+                if gdk_win is not None and hasattr(gdk_win, "get_xid"):
+                    try:
+                        activate_window_xid(gdk_win.get_xid())
+                    except Exception:
+                        pass
+                self.win.set_urgency_hint(False)
+            return False
+
         def show(self):
+            self.win.show_all()
             self.win.deiconify()   # vuelve desde la bandeja o desde minimizada
-            self.win.present()
+            self.win.set_urgency_hint(False)
+            ts = self._server_timestamp()
+            gdk_win = self.win.get_window()
+            if ts:
+                self.win.present_with_time(ts)
+                if gdk_win is not None:
+                    try:
+                        gdk_win.focus(ts)
+                    except Exception:
+                        pass
+            else:
+                self.win.present()
+            GLib.timeout_add(40, self._ensure_foreground)
 
         def quit(self):
+            if self._quitting:
+                return
+            self._quitting = True
+            for dlg in reversed(list(self._open_dialogs)):
+                try:
+                    if dlg is self._settings_dialog:
+                        dlg.response(Gtk.ResponseType.CANCEL)
+                        dlg.destroy()
+                    else:
+                        dlg.response(Gtk.ResponseType.CANCEL)
+                except Exception:
+                    pass
             self._stop_timer()
             stop_speaking()
             ptt = getattr(self, "_ptt_stop", None)
@@ -599,13 +933,33 @@ def run_gui(cfg, keys):
                 config.SOCK.unlink(missing_ok=True)
             except Exception:
                 pass
-            Gtk.main_quit()
+            ind = getattr(self, "indicator", None)
+            if ind is not None:
+                try:
+                    ai_cls = getattr(self, "_app_indicator_cls", None)
+                    if ai_cls is not None and hasattr(ind, "set_status"):
+                        ind.set_status(ai_cls.IndicatorStatus.PASSIVE)
+                    elif hasattr(ind, "set_visible"):
+                        ind.set_visible(False)
+                except Exception:
+                    pass
+            self.hud.destroy()
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            unload_whisper_models()
+            if Gtk.main_level() > 1:
+                GLib.idle_add(self._finish_quit)
+            else:
+                Gtk.main_quit()
 
         # ---- cerrar con confirmación y minimizar a la bandeja
         def _confirm_quit(self):
             grabando = self.rec is not None
+            parent = self._open_dialogs[-1] if self._open_dialogs else self.win
             dlg = Gtk.MessageDialog(
-                transient_for=self.win, modal=True,
+                transient_for=parent, modal=True,
                 message_type=Gtk.MessageType.QUESTION,
                 buttons=Gtk.ButtonsType.NONE,
                 text=i18n.t("quit.title"),
@@ -623,6 +977,8 @@ def run_gui(cfg, keys):
 
         def on_delete(self, *_):
             """La X de la ventana pide confirmación en vez de cerrar a la primera."""
+            if self._quitting:
+                return False
             if not self._confirm_quit():
                 return True          # cancela el cierre
             self.quit()
@@ -658,6 +1014,7 @@ def run_gui(cfg, keys):
                 pass
             self._set_icon("normal")
             self.status.set_text(i18n.t("status.cancelled"))
+            self.hud.show_state("cancelled", i18n.t("hud.cancelled"), auto_hide_ms=1100)
             return False
 
         def on_window_state(self, _win, event):
@@ -786,6 +1143,7 @@ def run_gui(cfg, keys):
                 pass
             self.status.set_text(i18n.t("status.discarded"))
             self._set_icon("normal")
+            self.hud.show_state("cancelled", i18n.t("hud.discarded"), auto_hide_ms=1100)
             return False
 
         # ---- grabación
@@ -798,7 +1156,7 @@ def run_gui(cfg, keys):
             if self.busy:
                 return False
             if self.rec is None:
-                if forced_mode in self.MODOS:
+                if forced_mode in config.available_modes(self.cfg):
                     self._set_modo(forced_mode, avisar=False)
                 self._start_recording()
             else:
@@ -822,6 +1180,7 @@ def run_gui(cfg, keys):
                     al_terminar=lambda motivo: GLib.idle_add(self._vad_terminado, motivo),
                     al_hablar=lambda: GLib.idle_add(self._vad_hablando),
                     modelo=modelo_vad,
+                    on_level=lambda lvl: GLib.idle_add(self.hud.update_level, lvl),
                 )
             else:
                 self.rec = Recorder(path, source=self.cfg.get("audio_source", ""))
@@ -832,6 +1191,7 @@ def run_gui(cfg, keys):
                 cleanup_audio(path, dict(self.cfg, keep_recording=False))
                 self.status.set_text(f"Error: {e}")
                 self._set_icon("normal")
+                self.hud.show_state("error", i18n.t("hud.error"), str(e)[:80], auto_hide_ms=2600)
                 return
             self.last_path = None if vad_activo else path
             self.rec_started = time.time()
@@ -843,6 +1203,12 @@ def run_gui(cfg, keys):
             else:
                 self.status.set_text("Grabando… pulsa otra vez para terminar")
             self._set_icon("grabando")
+            self.hud.show_state(
+                "recording",
+                i18n.t("hud.listening" if vad_activo else "hud.recording"),
+                self._mode_badge(),
+                show_meter=vad_activo,
+            )
             self.rec_timer = GLib.timeout_add(200, self._tick)
             self._feedback("start", "🎤 Grabando",
                            "Habla y para solo al callarte" if vad_activo
@@ -851,6 +1217,12 @@ def run_gui(cfg, keys):
         # ---- Silero VAD: avisos desde el hilo de escucha
         def _vad_hablando(self):
             self.status.set_text("Te escucho… (para sola al callarte)")
+            self.hud.show_state(
+                "recording",
+                i18n.t("hud.recording"),
+                i18n.t("hud.vad_speech"),
+                show_meter=True,
+            )
             return False
 
         def _vad_terminado(self, motivo):
@@ -864,6 +1236,7 @@ def run_gui(cfg, keys):
             if motivo == "cancelado" or audio is None or len(audio) == 0:
                 self._set_icon("normal")
                 self.status.set_text(f"Sin dictado: {motivo}")
+                self.hud.show_state("cancelled", i18n.t("hud.no_speech"), motivo, auto_hide_ms=1500)
                 return False
             self._set_icon("transcribiendo")
             self._feedback("stop", "⏹ Grabación terminada", f"{motivo} · transcribiendo…")
@@ -882,6 +1255,7 @@ def run_gui(cfg, keys):
                 return False
             elapsed = time.time() - self.rec_started
             self.status.set_text(f"Grabando… {int(elapsed // 60)}:{int(elapsed % 60):02d} · pulsa para terminar (máx {self.cfg['max_record_seconds']} s)")
+            self.hud.update_timer(elapsed)
             if elapsed >= float(self.cfg["max_record_seconds"]):
                 self._stop_recording()
                 return False
@@ -898,6 +1272,7 @@ def run_gui(cfg, keys):
                 cleanup_audio(getattr(rec, "out", None), dict(self.cfg, keep_recording=False))
                 self.status.set_text(f"Error: {e}")
                 self._set_icon("normal")
+                self.hud.show_state("error", i18n.t("hud.error"), str(e)[:80], auto_hide_ms=2600)
                 return
             if capturado is not None and not isinstance(rec, RecorderVAD):
                 capturado = preserve_recording(capturado, self.cfg)
@@ -907,6 +1282,7 @@ def run_gui(cfg, keys):
             if capturado is None and isinstance(rec, RecorderVAD):
                 self.status.set_text("No se captó audio")
                 self._set_icon("normal")
+                self.hud.show_state("cancelled", i18n.t("hud.no_speech"), auto_hide_ms=1500)
                 return
             self._process(capturado)
 
@@ -923,6 +1299,7 @@ def run_gui(cfg, keys):
             self.btn_new.set_sensitive(False)
             speak_flag = bool(cfg.get("speak_replies") or self.btn_tts.get_active())
             self.status.set_text("Transcribiendo…" + (" (la primera vez descarga el modelo)" if cfg["stt_backend"] == "local" else ""))
+            self.hud.show_state("transcribing", i18n.t("hud.transcribing"), format_stt_indicator(cfg))
 
             def worker():
                 try:
@@ -930,6 +1307,7 @@ def run_gui(cfg, keys):
                     if not text:
                         self._set_status("No se ha entendido nada. Prueba otra vez, más cerca del micro.")
                         GLib.idle_add(self._set_icon, "normal")
+                        GLib.idle_add(self.hud.show_state, "cancelled", i18n.t("hud.no_speech"), "", 1600)
                         return
                     text = apply_replacements(text, cfg)   # diccionario propio
                     GLib.idle_add(self._append_copyable, f"Tú: {text}", text, "you")
@@ -938,16 +1316,22 @@ def run_gui(cfg, keys):
                         texto = text
                         if cfg.get("polish", False):
                             self._set_status("Puliendo el texto…")
+                            GLib.idle_add(
+                                self.hud.show_state, "transcribing",
+                                i18n.t("hud.polishing"), self._mode_badge(cfg),
+                            )
                             texto = apply_replacements(
                                 polish_text(text, cfg, keys, self.session_id), cfg)
                             self._append_idle(f"→ {texto}\n", "sys")
                         self._set_status("Enviando a Home Assistant…")
+                        GLib.idle_add(self.hud.show_state, "thinking", i18n.t("hud.sending_ha"), "")
                         try:
                             dicho, tipo = ha_say(texto, cfg, keys)
                         except Exception as e:
                             self._append_idle(f"[error] {e}\n\n", "sys")
                             self._set_status(f"Error: {e}")
                             GLib.idle_add(self._set_icon, "normal")
+                            GLib.idle_add(self.hud.show_state, "error", i18n.t("hud.error"), str(e)[:80], 3000)
                             return
                         GLib.idle_add(self._finish_ha, dicho, tipo, texto)
                         return
@@ -956,6 +1340,10 @@ def run_gui(cfg, keys):
                         final = text
                         if cfg.get("polish", False):
                             self._set_status("Puliendo el texto…")
+                            GLib.idle_add(
+                                self.hud.show_state, "transcribing",
+                                i18n.t("hud.polishing"), self._mode_badge(cfg),
+                            )
                             final = apply_replacements(
                                 polish_text(text, cfg, keys, self.session_id), cfg)
                         GLib.idle_add(self._finish_transcript, final,
@@ -966,6 +1354,11 @@ def run_gui(cfg, keys):
                     self._append_idle(f"{i18n.t('app.title')}: ", "sys")
                     use_web = bool(cfg.get("web_search", False))
                     self._set_status(i18n.t("status.searching_web") if use_web else "Pensando…")
+                    GLib.idle_add(
+                        self.hud.show_state, "thinking",
+                        i18n.t("hud.searching_web" if use_web else "hud.thinking"),
+                        config.model_for(cfg),
+                    )
                     holder = {"t0": time.time()}
 
                     def on_delta(piece):
@@ -986,7 +1379,7 @@ def run_gui(cfg, keys):
                         bits.append(f"STT ${cost:.4f}")
                     if usage.get("total_tokens"):
                         bits.append(f"{usage.get('total_tokens')} tok")
-                    GLib.idle_add(self._finish_answer, answer, bits, text)
+                    GLib.idle_add(self._finish_answer, answer, bits, text, speak_flag)
                     if speak_flag:
                         self._speak_async(answer, cfg, keys)
                 except Exception as e:
@@ -998,6 +1391,7 @@ def run_gui(cfg, keys):
                     self._append_idle(f"[error] {e}\n\n", "sys")
                     self._set_status(f"Error: {e}")
                     GLib.idle_add(self._set_icon, "normal")
+                    GLib.idle_add(self.hud.show_state, "error", i18n.t("hud.error"), str(e)[:80], 3000)
                 finally:
                     # También se borra si transcribe() lanza una excepción.
                     cleanup_audio(path, cfg)
@@ -1113,6 +1507,7 @@ def run_gui(cfg, keys):
                                      if ok else "Transcrito (no se pudo copiar al portapapeles)")
             self._icono_listo_un_momento()
             self._feedback("done", "✅ Transcrito", (text[:160] + "…") if len(text) > 160 else text)
+            self.hud.show_state("done", i18n.t("hud.done"), text[:48], auto_hide_ms=1500)
             return False
 
         def _do_insert(self):
@@ -1133,11 +1528,14 @@ def run_gui(cfg, keys):
             self.status.set_text(" · ".join(bits))
             self._icono_listo_un_momento()
             self._feedback("done", "🏠 Home Assistant", dicho[:160])
-            if self.cfg.get("speak_replies") or self.btn_tts.get_active():
+            will_speak = bool(self.cfg.get("speak_replies") or self.btn_tts.get_active())
+            if will_speak:
                 self._speak_async(dicho, self.cfg, self.keys)
+            else:
+                self.hud.show_state("done", i18n.t("hud.done"), dicho[:48], auto_hide_ms=1800)
             return False
 
-        def _finish_answer(self, answer, bits, transcript=""):
+        def _finish_answer(self, answer, bits, transcript="", will_speak=False):
             self._append_copy_button(answer)
             self._append("\n\n")
             self._icono_listo_un_momento()
@@ -1148,6 +1546,8 @@ def run_gui(cfg, keys):
                 origen = "transcrito" if self.cfg.get("copy_transcript") else "respuesta"
                 bits.append(f"{origen} copiado al portapapeles" if ok else "no se pudo copiar")
             self.status.set_text(" · ".join(bits))
+            if not will_speak:
+                self.hud.show_state("done", i18n.t("hud.done"), answer[:48], auto_hide_ms=1600)
             return False
 
         def on_copy_toggled(self, btn):
@@ -1164,13 +1564,27 @@ def run_gui(cfg, keys):
             self.cfg["web_search"] = active
             config.save_config(self.cfg)
 
+        def _on_tts_state(self, active):
+            self.btn_stop_tts.set_sensitive(active)
+            self.btn_stop_tts.set_visible(active)
+            if active:
+                self.hud.show_state("speaking", i18n.t("hud.speaking"), "")
+            elif self.hud.state == "speaking" and self.rec is None and not self.busy:
+                self.hud.hide()
+            return False
+
+        def _on_tts_error(self, msg):
+            self.status.set_text(f"⚠ TTS: {msg}")
+            self.hud.show_state("error", i18n.t("hud.error"), f"TTS: {msg}"[:80], auto_hide_ms=3000)
+            return False
+
         def _speak_async(self, text, cfg, keys):
             threading.Thread(
                 target=speak,
                 args=(text, cfg, keys),
                 kwargs={
-                    "on_error": lambda msg: GLib.idle_add(self.status.set_text, f"⚠ TTS: {msg}"),
-                    "on_state": lambda active: GLib.idle_add(self.btn_stop_tts.set_sensitive, active),
+                    "on_error": lambda msg: GLib.idle_add(self._on_tts_error, msg),
+                    "on_state": lambda active: GLib.idle_add(self._on_tts_state, active),
                 },
                 daemon=True,
             ).start()
@@ -1178,6 +1592,9 @@ def run_gui(cfg, keys):
         def stop_tts(self, *_):
             stopped = stop_speaking()
             self.btn_stop_tts.set_sensitive(False)
+            self.btn_stop_tts.set_visible(False)
+            if self.hud.state == "speaking":
+                self.hud.hide()
             if stopped:
                 self.status.set_text(i18n.t("status.tts_stopped"))
             return False
@@ -1187,6 +1604,9 @@ def run_gui(cfg, keys):
             if not active:
                 stop_speaking()
                 self.btn_stop_tts.set_sensitive(False)
+                self.btn_stop_tts.set_visible(False)
+                if self.hud.state == "speaking":
+                    self.hud.hide()
             if (active and self.cfg.get("tts_backend") == "openrouter"
                     and not self.keys.get("OPENROUTER_API_KEY")):
                 btn.set_active(False)

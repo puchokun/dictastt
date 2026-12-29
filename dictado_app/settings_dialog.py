@@ -1,4 +1,4 @@
-"""Diálogo de Configuración de DictaSTT organizado en pestañas (Gtk.Notebook)."""
+"""Diálogo de Configuración de DictaSTT con barra lateral (Gtk.StackSidebar) y tarjetas."""
 
 import threading
 
@@ -6,15 +6,104 @@ from . import __version__, config, i18n
 from .audio import list_audio_sources
 from .backends import (
     ask_openrouter,
+    configure_whisper_idle_unload,
     fetch_openrouter_models,
     ha_discover_agents,
-    ha_ping,
     ha_say,
     load_cached_openrouter_models,
     searxng_ping,
+    unload_whisper_models,
     voices_for_tts_model,
 )
 from .desktop import PTT_KEYS
+from .hud import HUD_POSITIONS
+
+_SETTINGS_CSS = b"""
+.dictastt-settings-sidebar {
+    border-right: 1px solid alpha(@theme_fg_color, 0.12);
+    background-color: alpha(@theme_base_color, 0.45);
+}
+.dictastt-settings-sidebar list {
+    background-color: transparent;
+}
+.dictastt-settings-sidebar row {
+    padding: 9px 14px;
+    border-radius: 6px;
+    margin: 2px 6px;
+}
+.dictastt-settings-page-title {
+    font-size: 16px;
+    font-weight: bold;
+    margin-bottom: 4px;
+}
+.dictastt-settings-card-title {
+    font-size: 12px;
+    font-weight: bold;
+    color: alpha(@theme_fg_color, 0.72);
+    margin-bottom: 4px;
+    margin-left: 2px;
+}
+.dictastt-settings-card {
+    background-color: alpha(@theme_base_color, 0.65);
+    border: 1px solid alpha(@theme_fg_color, 0.12);
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+.dictastt-settings-row-title {
+    font-weight: normal;
+}
+.dictastt-settings-subtitle {
+    font-size: 11px;
+    color: alpha(@theme_fg_color, 0.62);
+}
+.dictastt-settings-version {
+    font-size: 11px;
+    color: alpha(@theme_fg_color, 0.50);
+    padding: 8px 12px;
+}
+"""
+
+_css_loaded_screens = set()
+
+
+def _ensure_settings_css(Gtk, widget):
+    screen = widget.get_screen()
+    if screen is None:
+        return
+    key = id(screen)
+    if key in _css_loaded_screens:
+        return
+    try:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(_SETTINGS_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        _css_loaded_screens.add(key)
+    except Exception:
+        pass
+
+
+def _ignore_scroll(widget, _event):
+    """Evita que la rueda cambie valores en combos/contadores y la deja subir al ScrollWindow."""
+    try:
+        widget.stop_emission_by_name("scroll-event")
+    except Exception:
+        pass
+    return False
+
+
+def _disable_scroll(widget):
+    widget.connect("scroll-event", _ignore_scroll)
+    child = widget.get_child() if hasattr(widget, "get_child") else None
+    if child is not None:
+        child.connect("scroll-event", _ignore_scroll)
+    return widget
+
+
+def _set_status_label(lbl, text):
+    lbl.set_text(text)
+    lbl.set_visible(bool(text))
 
 
 def _set_combo_options(combo, options, current_text):
@@ -34,139 +123,192 @@ def _combo_entry_text(combo):
     return (combo.get_active_text() or "").strip()
 
 
-def _make_tab_builder(Gtk, notebook, title):
-    """Crea una pestaña basada en Gtk.Grid con márgenes y helpers para añadir controles."""
-    grid = Gtk.Grid(column_spacing=12, row_spacing=10)
-    for side in ("top", "bottom", "start", "end"):
-        getattr(grid, f"set_margin_{side}")(12)
+def _label_block(Gtk, title, subtitle=""):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    box.set_valign(Gtk.Align.CENTER)
+    lbl_t = Gtk.Label(label=title, xalign=0)
+    lbl_t.set_line_wrap(True)
+    lbl_t.get_style_context().add_class("dictastt-settings-row-title")
+    box.pack_start(lbl_t, False, False, 0)
+    if subtitle:
+        lbl_s = Gtk.Label(label=subtitle, xalign=0)
+        lbl_s.set_line_wrap(True)
+        lbl_s.get_style_context().add_class("dictastt-settings-subtitle")
+        box.pack_start(lbl_s, False, False, 0)
+    return box
+
+
+def _make_page(Gtk, stack, page_id, title):
+    """Crea una página scrollable dentro del Gtk.Stack con título y helper de tarjetas."""
     scrolled = Gtk.ScrolledWindow()
     scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    scrolled.add(grid)
-    notebook.append_page(scrolled, Gtk.Label(label=title))
-    state = {"row": 0}
+    scrolled.set_hexpand(True)
+    scrolled.set_vexpand(True)
 
-    def add_entry(label, value="", secret=False, placeholder=""):
-        row = state["row"]
-        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
-        e = Gtk.Entry()
-        e.set_hexpand(True)
-        if value:
-            e.set_text(value)
-        if placeholder:
-            e.set_placeholder_text(placeholder)
-        if secret:
-            e.set_visibility(False)
-            e.set_input_purpose(Gtk.InputPurpose.PASSWORD)
-            e.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
-            e.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, i18n.t("settings.key.toggle_visibility"))
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    outer.set_margin_top(16)
+    outer.set_margin_bottom(18)
+    outer.set_margin_start(20)
+    outer.set_margin_end(20)
 
-            def toggle_eye(entry, *_a):
-                entry.set_visibility(not entry.get_visibility())
+    heading = Gtk.Label(label=title, xalign=0)
+    heading.get_style_context().add_class("dictastt-settings-page-title")
+    outer.pack_start(heading, False, False, 0)
 
-            e.connect("icon-press", toggle_eye)
-        grid.attach(e, 1, row, 1, 1)
-        state["row"] += 1
-        return e
+    scrolled.add(outer)
+    stack.add_titled(scrolled, page_id, title)
 
-    def add_combo(label, options, current, tooltip=""):
-        """options puede ser lista de strings o de tuplas (id, texto_visible)."""
-        row = state["row"]
-        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
-        c = Gtk.ComboBoxText()
-        c.set_hexpand(True)
-        ids = []
-        for opt in options:
-            if isinstance(opt, tuple):
-                opt_id, opt_label = opt
+    def add_card(card_title=""):
+        wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        if card_title:
+            lbl = Gtk.Label(label=card_title, xalign=0)
+            lbl.get_style_context().add_class("dictastt-settings-card-title")
+            wrapper.pack_start(lbl, False, False, 0)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("dictastt-settings-card")
+        wrapper.pack_start(card, False, False, 0)
+        outer.pack_start(wrapper, False, False, 0)
+
+        def _row(title_text, control, subtitle="", expand_control=False):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            row.set_valign(Gtk.Align.CENTER)
+            row.pack_start(_label_block(Gtk, title_text, subtitle), True, True, 0)
+            control.set_valign(Gtk.Align.CENTER)
+            row.pack_end(control, expand_control, expand_control, 0)
+            card.pack_start(row, False, False, 0)
+            return row, control
+
+        def add_switch(title_text, active, subtitle=""):
+            sw = Gtk.Switch()
+            sw.set_active(bool(active))
+            return _row(title_text, sw, subtitle)
+
+        def add_combo(title_text, options, current, subtitle=""):
+            c = Gtk.ComboBoxText()
+            c.set_size_request(240, -1)
+            ids = []
+            for opt in options:
+                if isinstance(opt, tuple):
+                    opt_id, opt_label = opt
+                else:
+                    opt_id, opt_label = opt, opt
+                c.append(opt_id, opt_label)
+                ids.append(opt_id)
+            if current in ids:
+                c.set_active_id(current)
             else:
-                opt_id, opt_label = opt, opt
-            c.append(opt_id, opt_label)
-            ids.append(opt_id)
-        if current in ids:
-            c.set_active_id(current)
-        else:
-            c.set_active(0)
-        if tooltip:
-            c.set_tooltip_text(tooltip)
-        grid.attach(c, 1, row, 1, 1)
-        state["row"] += 1
-        return c
+                c.set_active(0)
+            _disable_scroll(c)
+            return _row(title_text, c, subtitle)
 
-    def add_combo_entry(label, options, current, tooltip=""):
-        row = state["row"]
-        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
-        c = Gtk.ComboBoxText.new_with_entry()
-        c.set_hexpand(True)
-        _set_combo_options(c, options, current or "")
-        if tooltip:
-            c.set_tooltip_text(tooltip)
-        grid.attach(c, 1, row, 1, 1)
-        state["row"] += 1
-        return c
+        def add_combo_entry(title_text, options, current, subtitle=""):
+            c = Gtk.ComboBoxText.new_with_entry()
+            c.set_size_request(255, -1)
+            _set_combo_options(c, options, current or "")
+            _disable_scroll(c)
+            return _row(title_text, c, subtitle)
 
-    def add_check(label, active, tooltip=""):
-        row = state["row"]
-        chk = Gtk.CheckButton(label=label)
-        chk.set_active(bool(active))
-        if tooltip:
-            chk.set_tooltip_text(tooltip)
-        grid.attach(chk, 0, row, 2, 1)
-        state["row"] += 1
-        return chk
+        def add_entry(title_text, value="", secret=False, placeholder="", subtitle=""):
+            e = Gtk.Entry()
+            e.set_size_request(255, -1)
+            if value:
+                e.set_text(value)
+            if placeholder:
+                e.set_placeholder_text(placeholder)
+            if secret:
+                e.set_visibility(False)
+                e.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+                e.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+                e.set_icon_tooltip_text(
+                    Gtk.EntryIconPosition.SECONDARY, i18n.t("settings.key.toggle_visibility")
+                )
 
-    def add_separator(heading=""):
-        row = state["row"]
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep.set_margin_top(6)
-        sep.set_margin_bottom(2)
-        grid.attach(sep, 0, row, 2, 1)
-        state["row"] += 1
-        if heading:
-            lbl = Gtk.Label(xalign=0)
-            lbl.set_markup(f"<b>{heading}</b>")
-            grid.attach(lbl, 0, state["row"], 2, 1)
-            state["row"] += 1
+                def toggle_eye(entry, *_a):
+                    entry.set_visibility(not entry.get_visibility())
 
-    def add_row(widget):
-        row = state["row"]
-        grid.attach(widget, 0, row, 2, 1)
-        state["row"] += 1
-        return widget
+                e.connect("icon-press", toggle_eye)
+            return _row(title_text, e, subtitle)
 
-    def add_labeled_widget(label, widget):
-        row = state["row"]
-        grid.attach(Gtk.Label(label=label, xalign=0, yalign=0), 0, row, 1, 1)
-        grid.attach(widget, 1, row, 1, 1)
-        state["row"] += 1
-        return widget
+        def add_spin(title_text, value, lower, upper, step, digits=0, subtitle=""):
+            try:
+                num = float(str(value).replace(",", ".").strip())
+            except (TypeError, ValueError):
+                num = float(lower)
+            num = min(float(upper), max(float(lower), num))
+            adj = Gtk.Adjustment(value=num, lower=float(lower), upper=float(upper),
+                                 step_increment=float(step), page_increment=float(step) * 5)
+            sp = Gtk.SpinButton(adjustment=adj, climb_rate=float(step), digits=int(digits))
+            sp.set_numeric(True)
+            sp.set_size_request(110, -1)
+            _disable_scroll(sp)
+            return _row(title_text, sp, subtitle)
 
-    return {
-        "grid": grid,
-        "add_entry": add_entry,
-        "add_combo": add_combo,
-        "add_combo_entry": add_combo_entry,
-        "add_check": add_check,
-        "add_separator": add_separator,
-        "add_row": add_row,
-        "add_labeled_widget": add_labeled_widget,
-    }
+        def add_widget(widget):
+            card.pack_start(widget, False, False, 0)
+            return widget
+
+        return {
+            "wrapper": wrapper,
+            "card": card,
+            "add_switch": add_switch,
+            "add_combo": add_combo,
+            "add_combo_entry": add_combo_entry,
+            "add_entry": add_entry,
+            "add_spin": add_spin,
+            "add_widget": add_widget,
+        }
+
+    return {"scrolled": scrolled, "outer": outer, "add_card": add_card}
 
 
 def open_settings_dialog(app, Gtk, GLib):
-    """Abre el diálogo modal de configuración con pestañas y aplica los cambios si se guarda."""
-    dialog = Gtk.Dialog(title=i18n.t("settings.title"), transient_for=app.win, modal=True)
+    """Abre el diálogo de configuración con barra lateral y aplica los cambios al guardar."""
+    existing = getattr(app, "_settings_dialog", None)
+    if existing is not None:
+        existing.present()
+        return False
+
+    dialog = Gtk.Dialog(title=i18n.t("settings.title"), transient_for=app.win, modal=False)
+    app._settings_dialog = dialog
+    app._register_dialog(dialog)
     dialog.add_button(i18n.t("settings.cancel"), Gtk.ResponseType.CANCEL)
-    dialog.add_button(i18n.t("settings.save"), Gtk.ResponseType.OK)
+    save_btn = dialog.add_button(i18n.t("settings.save"), Gtk.ResponseType.OK)
+    save_btn.get_style_context().add_class("suggested-action")
     dialog.set_default_response(Gtk.ResponseType.OK)
-    dialog.set_default_size(600, 520)
+    dialog.set_default_size(760, 560)
+    _ensure_settings_css(Gtk, dialog)
+
     area = dialog.get_content_area()
     for side in ("top", "bottom", "start", "end"):
-        getattr(area, f"set_margin_{side}")(10)
-    area.set_spacing(8)
+        getattr(area, f"set_margin_{side}")(0)
+    area.set_spacing(0)
 
-    notebook = Gtk.Notebook()
-    notebook.set_vexpand(True)
-    area.pack_start(notebook, True, True, 0)
+    shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    shell.set_vexpand(True)
+    shell.set_hexpand(True)
+    area.pack_start(shell, True, True, 0)
+
+    stack = Gtk.Stack()
+    stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+    stack.set_transition_duration(140)
+    stack.set_hexpand(True)
+    stack.set_vexpand(True)
+
+    sidebar_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    sidebar_col.set_size_request(185, -1)
+    sidebar_col.get_style_context().add_class("dictastt-settings-sidebar")
+
+    sidebar = Gtk.StackSidebar()
+    sidebar.set_stack(stack)
+    sidebar.set_vexpand(True)
+    sidebar_col.pack_start(sidebar, True, True, 6)
+
+    footer = Gtk.Label(label=i18n.t("settings.version_footer", version=__version__), xalign=0)
+    footer.get_style_context().add_class("dictastt-settings-version")
+    sidebar_col.pack_end(footer, False, False, 0)
+
+    shell.pack_start(sidebar_col, False, False, 0)
+    shell.pack_start(stack, True, True, 0)
 
     closed = {"value": False}
     agents_timer = {"id": 0}
@@ -176,9 +318,11 @@ def open_settings_dialog(app, Gtk, GLib):
     catalog = load_cached_openrouter_models()
     catalog_state = {"tts_voices": dict(catalog.get("tts_voices") or {})}
 
-    # ── Pestaña 1: General ─────────────────────────────────────────────
-    tab_gen = _make_tab_builder(Gtk, notebook, i18n.t("settings.tab.general"))
-    c_action = tab_gen["add_combo"](
+    # ── Página 1: General ──────────────────────────────────────────────
+    page_gen = _make_page(Gtk, stack, "general", i18n.t("settings.tab.general"))
+
+    card_beh = page_gen["add_card"](i18n.t("settings.card.behavior"))
+    _r, c_action = card_beh["add_combo"](
         i18n.t("settings.action"),
         [
             ("answer", i18n.t("mode.answer.label")),
@@ -187,83 +331,187 @@ def open_settings_dialog(app, Gtk, GLib):
         ],
         config.mode(app.cfg),
     )
-    ui_lang_options = [("auto", i18n.t("settings.ui_language.auto"))]
-    for code in i18n.available_languages():
-        ui_lang_options.append((code, i18n.t(f"settings.ui_language.{code}", default=code)))
-    c_ui_lang = tab_gen["add_combo"](
-        i18n.t("settings.ui_language"),
-        ui_lang_options,
-        app.cfg.get("ui_language", "auto"),
-    )
-    e_lang = tab_gen["add_entry"](
+    _r, e_lang = card_beh["add_entry"](
         i18n.t("settings.dictation_language"),
         app.cfg.get("language", ""),
         placeholder=i18n.t("settings.dictation_language.placeholder"),
     )
-    tab_gen["add_separator"]()
-    chk_polish = tab_gen["add_check"](
+    ui_lang_options = [("auto", i18n.t("settings.ui_language.auto"))]
+    for code in i18n.available_languages():
+        ui_lang_options.append((code, i18n.t(f"settings.ui_language.{code}", default=code)))
+    _r, c_ui_lang = card_beh["add_combo"](
+        i18n.t("settings.ui_language"),
+        ui_lang_options,
+        app.cfg.get("ui_language", "auto"),
+    )
+    _r, sw_polish = card_beh["add_switch"](
         i18n.t("settings.polish"),
         app.cfg.get("polish", False),
         i18n.t("settings.polish.tip"),
     )
-    chk_history = tab_gen["add_check"](
+    _r, sw_ha_enabled = card_beh["add_switch"](
+        i18n.t("settings.ha_enabled"),
+        config.ha_enabled(app.cfg),
+        i18n.t("settings.ha_enabled.tip"),
+    )
+
+    card_txt = page_gen["add_card"](i18n.t("settings.card.text_insert"))
+    _r, sw_paste = card_txt["add_switch"](
+        i18n.t("settings.auto_paste"),
+        app.cfg.get("auto_paste", False),
+        i18n.t("settings.auto_paste.tip"),
+    )
+    row_insert, c_insert = card_txt["add_combo"](
+        i18n.t("settings.insert_method"),
+        [
+            ("clipboard", i18n.t("settings.insert_method.clipboard")),
+            ("type", i18n.t("settings.insert_method.type")),
+        ],
+        app.cfg.get("insert_method", "clipboard"),
+        i18n.t("settings.insert_method.tip"),
+    )
+    dicc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    dicc_label_box = _label_block(
+        Gtk,
+        i18n.t("settings.dictionary").rstrip("…."),
+        i18n.t("settings.dictionary.count", count=len(app.cfg.get("replacements") or [])),
+    )
+    lbl_dicc = dicc_label_box.get_children()[-1]
+    dicc_row.pack_start(dicc_label_box, True, True, 0)
+    btn_dicc = Gtk.Button(label=i18n.t("settings.dictionary"))
+    btn_dicc.set_valign(Gtk.Align.CENTER)
+    btn_dicc.set_tooltip_text(i18n.t("settings.dictionary.tip"))
+    dicc_row.pack_end(btn_dicc, False, False, 0)
+    card_txt["add_widget"](dicc_row)
+
+    def on_dicc(*_a):
+        app._edit_replacements(lbl_dicc)
+        return False
+
+    btn_dicc.connect("clicked", on_dicc)
+
+    card_priv = page_gen["add_card"](i18n.t("settings.card.privacy"))
+    _r, sw_history = card_priv["add_switch"](
         i18n.t("settings.keep_history"),
         app.cfg.get("keep_history", True),
         i18n.t("settings.keep_history.tip"),
     )
-    chk_keep = tab_gen["add_check"](
+    _r, sw_keep = card_priv["add_switch"](
         i18n.t("settings.keep_recording"),
         app.cfg.get("keep_recording", False),
         i18n.t("settings.keep_recording.tip"),
     )
 
-    # ── Pestaña 2: Voz y micro ─────────────────────────────────────────
-    tab_voice = _make_tab_builder(Gtk, notebook, i18n.t("settings.tab.voice"))
+    # ── Página 2: Audio y grabación ────────────────────────────────────
+    page_audio = _make_page(Gtk, stack, "audio", i18n.t("settings.tab.audio"))
+
+    card_mic = page_audio["add_card"](i18n.t("settings.card.mic"))
     current_source = (app.cfg.get("audio_source") or "").strip()
     source_options = [("", i18n.t("settings.audio_source.default"))] + list_audio_sources()
     if current_source and current_source not in {opt[0] for opt in source_options}:
         source_options.append((current_source, current_source))
-    c_audio_source = tab_voice["add_combo"](
+    _r, c_audio_source = card_mic["add_combo"](
         i18n.t("settings.audio_source"),
         source_options,
         current_source,
     )
-    e_max_rec = tab_voice["add_entry"](
+    _r, sp_max_rec = card_mic["add_spin"](
         i18n.t("settings.max_record_seconds"),
-        str(app.cfg.get("max_record_seconds", config.DEFAULTS["max_record_seconds"])),
+        app.cfg.get("max_record_seconds", config.DEFAULTS["max_record_seconds"]),
+        5, 600, 5, digits=0,
     )
-    c_stt = tab_voice["add_combo"](
+
+    card_vad = page_audio["add_card"](i18n.t("settings.section.vad"))
+    _r, sw_vad = card_vad["add_switch"](
+        i18n.t("settings.vad_stop"),
+        app.cfg.get("vad_stop", False),
+        i18n.t("settings.vad_stop.tip"),
+    )
+    row_vad_silence, sp_silencio = card_vad["add_spin"](
+        i18n.t("settings.vad_silence_s"),
+        app.cfg.get("vad_silence_s", config.DEFAULTS["vad_silence_s"]),
+        0.2, 10.0, 0.1, digits=1,
+    )
+    row_vad_wait, sp_espera = card_vad["add_spin"](
+        i18n.t("settings.vad_initial_wait_s"),
+        app.cfg.get("vad_initial_wait_s", config.DEFAULTS["vad_initial_wait_s"]),
+        1.0, 60.0, 1.0, digits=1,
+    )
+
+    card_ptt = page_audio["add_card"](i18n.t("settings.section.ptt"))
+    _r, sw_ptt = card_ptt["add_switch"](
+        i18n.t("settings.ptt_enabled"),
+        app.cfg.get("ptt_enabled", False),
+        i18n.t("settings.ptt_enabled.tip"),
+    )
+    row_ptt_key, c_ptt = card_ptt["add_combo"](
+        i18n.t("settings.ptt_key"),
+        list(PTT_KEYS),
+        app.cfg.get("ptt_key", "Scroll_Lock"),
+        i18n.t("settings.ptt_key.tip"),
+    )
+
+    # ── Página 3: Transcripción y voz ──────────────────────────────────
+    page_speech = _make_page(Gtk, stack, "speech", i18n.t("settings.tab.speech"))
+
+    card_stt = page_speech["add_card"](i18n.t("settings.card.stt"))
+    _r, c_stt = card_stt["add_combo"](
         i18n.t("settings.stt_backend"),
-        ["local", "openrouter"],
+        [
+            ("local", i18n.t("settings.stt_backend.local")),
+            ("openrouter", i18n.t("settings.stt_backend.openrouter")),
+        ],
         app.cfg.get("stt_backend", "local"),
     )
-    c_whisper = tab_voice["add_combo"](
+    row_whisper, c_whisper = card_stt["add_combo"](
         i18n.t("settings.whisper_model"),
         ["tiny", "base", "small", "medium", "large-v3-turbo"],
         app.cfg.get("whisper_model", "small"),
     )
-    c_or_stt = tab_voice["add_combo_entry"](
+    row_whisper_cache, c_whisper_cache = card_stt["add_combo"](
+        i18n.t("settings.whisper_cache_mode"),
+        [
+            ("keep", i18n.t("settings.whisper_cache.keep")),
+            ("idle", i18n.t("settings.whisper_cache.idle")),
+            ("unload", i18n.t("settings.whisper_cache.unload")),
+        ],
+        app.cfg.get("whisper_cache_mode", "keep"),
+        i18n.t("settings.whisper_cache_mode.tip"),
+    )
+    row_whisper_idle, sp_whisper_idle = card_stt["add_spin"](
+        i18n.t("settings.whisper_idle_minutes"),
+        app.cfg.get("whisper_idle_minutes", config.DEFAULTS["whisper_idle_minutes"]),
+        1, 120, 1, digits=0,
+    )
+    row_or_stt, c_or_stt = card_stt["add_combo_entry"](
         i18n.t("settings.openrouter_stt_model"),
         catalog["stt"],
         app.cfg.get("openrouter_stt_model", config.DEFAULTS["openrouter_stt_model"]),
     )
-    c_tts = tab_voice["add_combo"](
+
+    card_tts = page_speech["add_card"](i18n.t("settings.card.tts"))
+    _r, c_tts = card_tts["add_combo"](
         i18n.t("settings.tts_backend"),
-        ["off", "espeak", "piper", "openrouter"],
+        [
+            ("off", i18n.t("settings.tts_backend.off")),
+            ("espeak", i18n.t("settings.tts_backend.espeak")),
+            ("piper", i18n.t("settings.tts_backend.piper")),
+            ("openrouter", i18n.t("settings.tts_backend.openrouter")),
+        ],
         app.cfg.get("tts_backend", "off"),
     )
     current_tts_model = app.cfg.get("openrouter_tts_model", config.DEFAULTS["openrouter_tts_model"])
-    c_or_tts = tab_voice["add_combo_entry"](
+    row_or_tts, c_or_tts = card_tts["add_combo_entry"](
         i18n.t("settings.openrouter_tts_model"),
         catalog["tts"],
         current_tts_model,
     )
     current_tts_voice = app.cfg.get("tts_voice_openrouter", config.DEFAULTS["tts_voice_openrouter"])
-    c_or_tts_voice = tab_voice["add_combo_entry"](
+    row_or_tts_voice, c_or_tts_voice = card_tts["add_combo_entry"](
         i18n.t("settings.openrouter_tts_voice"),
         voices_for_tts_model(current_tts_model, catalog_state["tts_voices"]),
         current_tts_voice,
-        tooltip=i18n.t("settings.openrouter_tts_voice.placeholder"),
+        i18n.t("settings.openrouter_tts_voice.placeholder"),
     )
     voice_guard = {"updating": False}
 
@@ -282,92 +530,79 @@ def open_settings_dialog(app, Gtk, GLib):
             voice_guard["updating"] = False
 
     c_or_tts.connect("changed", lambda *_a: _sync_tts_voices(auto_pick=True))
-    tab_voice["add_separator"](i18n.t("settings.section.vad"))
-    chk_vad = tab_voice["add_check"](
-        i18n.t("settings.vad_stop"),
-        app.cfg.get("vad_stop", False),
-        i18n.t("settings.vad_stop.tip"),
-    )
-    e_silencio = tab_voice["add_entry"](
-        i18n.t("settings.vad_silence_s"),
-        str(app.cfg.get("vad_silence_s", config.DEFAULTS["vad_silence_s"])),
-    )
-    e_espera = tab_voice["add_entry"](
-        i18n.t("settings.vad_initial_wait_s"),
-        str(app.cfg.get("vad_initial_wait_s", config.DEFAULTS["vad_initial_wait_s"])),
-    )
-    tab_voice["add_separator"](i18n.t("settings.section.ptt"))
-    chk_ptt = tab_voice["add_check"](
-        i18n.t("settings.ptt_enabled"),
-        app.cfg.get("ptt_enabled", False),
-        i18n.t("settings.ptt_enabled.tip"),
-    )
-    c_ptt = tab_voice["add_combo"](
-        i18n.t("settings.ptt_key"),
-        list(PTT_KEYS),
-        app.cfg.get("ptt_key", "Scroll_Lock"),
-        tooltip=i18n.t("settings.ptt_key.tip"),
-    )
 
-    # ── Pestaña 3: Modelos y claves ────────────────────────────────────
-    tab_models = _make_tab_builder(Gtk, notebook, i18n.t("settings.tab.models"))
-    c_or_llm = tab_models["add_combo_entry"](
+    # ── Página 4: IA y búsqueda ────────────────────────────────────────
+    page_ai = _make_page(Gtk, stack, "ai", i18n.t("settings.tab.ai"))
+
+    card_or = page_ai["add_card"](i18n.t("settings.card.openrouter"))
+    _r, e_or = card_or["add_entry"](
+        i18n.t("settings.openrouter_key"),
+        secret=True,
+        placeholder=i18n.t(
+            "settings.key.placeholder_saved_f" if has_or else "settings.key.placeholder_empty_f"
+        ),
+    )
+    or_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_probe = Gtk.Button(label=i18n.t("settings.probe"))
+    btn_probe.set_tooltip_text(i18n.t("settings.probe.tip"))
+    or_actions.pack_start(btn_probe, False, False, 0)
+    btn_refresh_models = Gtk.Button(label=i18n.t("settings.models_refresh"))
+    btn_refresh_models.set_tooltip_text(i18n.t("settings.models_refresh.tip"))
+    or_actions.pack_start(btn_refresh_models, False, False, 0)
+    card_or["add_widget"](or_actions)
+
+    lbl_probe = Gtk.Label(label="", xalign=0)
+    lbl_probe.set_line_wrap(True)
+    lbl_probe.set_selectable(True)
+    lbl_probe.set_no_show_all(True)
+    lbl_probe.hide()
+    lbl_probe.get_style_context().add_class("dictastt-settings-subtitle")
+    card_or["add_widget"](lbl_probe)
+
+    lbl_models_status = Gtk.Label(label="", xalign=0)
+    lbl_models_status.set_line_wrap(True)
+    lbl_models_status.set_no_show_all(True)
+    lbl_models_status.hide()
+    lbl_models_status.get_style_context().add_class("dictastt-settings-subtitle")
+    card_or["add_widget"](lbl_models_status)
+
+    note = Gtk.Label(label=i18n.t("settings.keys_note"), xalign=0)
+    note.set_line_wrap(True)
+    note.get_style_context().add_class("dictastt-settings-subtitle")
+    card_or["add_widget"](note)
+
+    card_llm = page_ai["add_card"](i18n.t("settings.card.llm"))
+    _r, c_or_llm = card_llm["add_combo_entry"](
         i18n.t("settings.llm_model"),
         catalog["llm"],
         config.model_for(app.cfg),
     )
-
-    refresh_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    btn_refresh_models = Gtk.Button(label=i18n.t("settings.models_refresh"))
-    btn_refresh_models.set_tooltip_text(i18n.t("settings.models_refresh.tip"))
-    refresh_row.pack_start(btn_refresh_models, False, False, 0)
-    lbl_models_status = Gtk.Label(label="", xalign=0)
-    lbl_models_status.set_line_wrap(True)
-    lbl_models_status.set_opacity(0.75)
-    refresh_row.pack_start(lbl_models_status, True, True, 0)
-    tab_models["add_row"](refresh_row)
+    _r, sp_context_turns = card_llm["add_spin"](
+        i18n.t("settings.context_turns"),
+        app.cfg.get("context_turns", config.DEFAULTS["context_turns"]),
+        0, 200, 1, digits=0,
+        subtitle=i18n.t("settings.context_turns.tip"),
+    )
+    lbl_prompt = Gtk.Label(label=i18n.t("settings.system_prompt"), xalign=0)
+    lbl_prompt.get_style_context().add_class("dictastt-settings-row-title")
+    card_llm["add_widget"](lbl_prompt)
 
     sw_prompt = Gtk.ScrolledWindow()
     sw_prompt.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    sw_prompt.set_size_request(-1, 72)
+    sw_prompt.set_size_request(-1, 78)
     sw_prompt.set_shadow_type(Gtk.ShadowType.IN)
     tv_system_prompt = Gtk.TextView()
     tv_system_prompt.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    tv_system_prompt.set_left_margin(6)
+    tv_system_prompt.set_right_margin(6)
+    tv_system_prompt.set_top_margin(4)
+    tv_system_prompt.set_bottom_margin(4)
     tv_system_prompt.get_buffer().set_text(app.cfg.get("system_prompt", config.DEFAULTS["system_prompt"]))
     sw_prompt.add(tv_system_prompt)
-    tab_models["add_labeled_widget"](i18n.t("settings.system_prompt"), sw_prompt)
+    card_llm["add_widget"](sw_prompt)
 
-    e_context_turns = tab_models["add_entry"](
-        i18n.t("settings.context_turns"),
-        str(app.cfg.get("context_turns", config.DEFAULTS["context_turns"])),
-    )
-    e_context_turns.set_tooltip_text(i18n.t("settings.context_turns.tip"))
-
-    tab_models["add_separator"]()
-    e_or = tab_models["add_entry"](
-        i18n.t("settings.openrouter_key"),
-        secret=True,
-        placeholder=i18n.t("settings.key.placeholder_saved_f" if has_or else "settings.key.placeholder_empty_f"),
-    )
-
-    note = Gtk.Label(label=i18n.t("settings.keys_note"), xalign=0)
-    note.set_line_wrap(True)
-    note.set_opacity(0.65)
-    tab_models["add_row"](note)
-
-    probe_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    btn_probe = Gtk.Button(label=i18n.t("settings.probe"))
-    btn_probe.set_tooltip_text(i18n.t("settings.probe.tip"))
-    probe_row.pack_start(btn_probe, False, False, 0)
-    lbl_probe = Gtk.Label(label="", xalign=0)
-    lbl_probe.set_line_wrap(True)
-    lbl_probe.set_selectable(True)
-    lbl_probe.set_opacity(0.85)
-    probe_row.pack_start(lbl_probe, True, True, 0)
-    tab_models["add_row"](probe_row)
-
-    tab_models["add_separator"](i18n.t("settings.section.web"))
-    c_web_backend = tab_models["add_combo"](
+    card_web = page_ai["add_card"](i18n.t("settings.section.web"))
+    _r, c_web_backend = card_web["add_combo"](
         i18n.t("settings.web_backend"),
         [
             ("openrouter", i18n.t("settings.web_backend.openrouter")),
@@ -375,37 +610,83 @@ def open_settings_dialog(app, Gtk, GLib):
         ],
         app.cfg.get("web_search_backend", "openrouter"),
     )
-    e_searxng_url = tab_models["add_entry"](
+    _r, sp_web_results = card_web["add_spin"](
+        i18n.t("settings.web_results"),
+        app.cfg.get("web_search_results", config.DEFAULTS["web_search_results"]),
+        1, 20, 1, digits=0,
+    )
+    row_searxng_url, e_searxng_url = card_web["add_entry"](
         i18n.t("settings.searxng_url"),
         app.cfg.get("searxng_url", ""),
         placeholder=i18n.t("settings.searxng_url.placeholder"),
     )
-    e_web_results = tab_models["add_entry"](
-        i18n.t("settings.web_results"),
-        str(app.cfg.get("web_search_results", config.DEFAULTS["web_search_results"])),
-    )
-    searx_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    row_searxng_test = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     btn_test_searxng = Gtk.Button(label=i18n.t("settings.searxng_test"))
-    searx_row.pack_start(btn_test_searxng, False, False, 0)
+    row_searxng_test.pack_start(btn_test_searxng, False, False, 0)
     lbl_searxng_test = Gtk.Label(label="", xalign=0)
     lbl_searxng_test.set_line_wrap(True)
     lbl_searxng_test.set_selectable(True)
-    lbl_searxng_test.set_opacity(0.85)
-    searx_row.pack_start(lbl_searxng_test, True, True, 0)
-    tab_models["add_row"](searx_row)
+    lbl_searxng_test.set_no_show_all(True)
+    lbl_searxng_test.hide()
+    lbl_searxng_test.get_style_context().add_class("dictastt-settings-subtitle")
+    row_searxng_test.pack_start(lbl_searxng_test, True, True, 0)
+    card_web["add_widget"](row_searxng_test)
 
-    # ── Pestaña 4: Home Assistant ──────────────────────────────────────
-    tab_ha = _make_tab_builder(Gtk, notebook, i18n.t("settings.tab.homeassistant"))
-    e_ha_url = tab_ha["add_entry"](
+    # ── Página 5: Escritorio y HUD ─────────────────────────────────────
+    page_desk = _make_page(Gtk, stack, "desktop", i18n.t("settings.tab.desktop_hud"))
+
+    card_hud = page_desk["add_card"](i18n.t("settings.card.hud"))
+    _r, sw_hud = card_hud["add_switch"](
+        i18n.t("settings.hud_enabled"),
+        app.cfg.get("hud_enabled", True),
+        i18n.t("settings.hud_enabled.tip"),
+    )
+    row_hud_always, sw_hud_always = card_hud["add_switch"](
+        i18n.t("settings.hud_always_visible"),
+        app.cfg.get("hud_always_visible", False),
+        i18n.t("settings.hud_always_visible.tip"),
+    )
+    row_hud_pos, c_hud_pos = card_hud["add_combo"](
+        i18n.t("settings.hud_position"),
+        [(p, i18n.t(f"settings.hud_position.{p}")) for p in HUD_POSITIONS],
+        app.cfg.get("hud_position", "bottom-center"),
+    )
+
+    card_win = page_desk["add_card"](i18n.t("settings.card.window_alerts"))
+    _r, sw_start_min = card_win["add_switch"](
+        i18n.t("settings.start_minimized"),
+        app.cfg.get("start_minimized", False),
+        i18n.t("settings.start_minimized.tip"),
+    )
+    _r, sw_sound = card_win["add_switch"](
+        i18n.t("settings.feedback_sound"),
+        app.cfg.get("feedback_sound", True),
+        i18n.t("settings.feedback_sound.tip"),
+    )
+    _r, sw_notify = card_win["add_switch"](
+        i18n.t("settings.feedback_notify"),
+        app.cfg.get("feedback_notify", True),
+        i18n.t("settings.feedback_notify.tip"),
+    )
+
+    # ── Página 6: Home Assistant ───────────────────────────────────────
+    page_ha = _make_page(Gtk, stack, "homeassistant", i18n.t("settings.tab.homeassistant"))
+
+    card_ha_conn = page_ha["add_card"](i18n.t("settings.card.ha_conn"))
+    _r, e_ha_url = card_ha_conn["add_entry"](
         i18n.t("settings.ha_url"),
         app.cfg.get("ha_url", ""),
         placeholder=i18n.t("settings.ha_url.placeholder"),
     )
-    e_ha_token = tab_ha["add_entry"](
+    _r, e_ha_token = card_ha_conn["add_entry"](
         i18n.t("settings.ha_token"),
         secret=True,
-        placeholder=i18n.t("settings.key.placeholder_saved_m" if has_ha else "settings.key.placeholder_empty_m"),
+        placeholder=i18n.t(
+            "settings.key.placeholder_saved_m" if has_ha else "settings.key.placeholder_empty_m"
+        ),
     )
+
+    card_ha_agent = page_ha["add_card"](i18n.t("settings.card.ha_agent"))
     c_ha_agent = Gtk.ComboBoxText()
     c_ha_agent.set_hexpand(True)
     c_ha_agent.append("", i18n.t("settings.ha_agent.default"))
@@ -413,7 +694,8 @@ def open_settings_dialog(app, Gtk, GLib):
     if agente_guardado:
         c_ha_agent.append(agente_guardado, agente_guardado)
     c_ha_agent.set_active_id(agente_guardado)
-    tab_ha["add_labeled_widget"](i18n.t("settings.ha_agent"), c_ha_agent)
+    _disable_scroll(c_ha_agent)
+    card_ha_agent["add_widget"](c_ha_agent)
 
     agents_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     btn_agents = Gtk.Button(label=i18n.t("settings.ha_find_agents"))
@@ -421,12 +703,13 @@ def open_settings_dialog(app, Gtk, GLib):
     agents_row.pack_start(btn_agents, False, False, 0)
     lbl_agents = Gtk.Label(label="", xalign=0)
     lbl_agents.set_line_wrap(True)
-    lbl_agents.set_opacity(0.75)
+    lbl_agents.set_no_show_all(True)
+    lbl_agents.hide()
+    lbl_agents.get_style_context().add_class("dictastt-settings-subtitle")
     agents_row.pack_start(lbl_agents, True, True, 0)
-    tab_ha["add_row"](agents_row)
+    card_ha_agent["add_widget"](agents_row)
 
-    tab_ha["add_separator"]()
-
+    card_ha_test = page_ha["add_card"](i18n.t("settings.card.ha_test"))
     ha_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     e_ha_test = Gtk.Entry()
     e_ha_test.set_text(i18n.t("settings.ha_test.default"))
@@ -436,60 +719,75 @@ def open_settings_dialog(app, Gtk, GLib):
     btn_ha.set_tooltip_text(i18n.t("settings.ha_test.tip"))
     ha_row.pack_start(e_ha_test, True, True, 0)
     ha_row.pack_start(btn_ha, False, False, 0)
-    tab_ha["add_row"](ha_row)
+    card_ha_test["add_widget"](ha_row)
 
     lbl_ha_test = Gtk.Label(label="", xalign=0)
     lbl_ha_test.set_line_wrap(True)
     lbl_ha_test.set_selectable(True)
-    lbl_ha_test.set_opacity(0.85)
-    tab_ha["add_row"](lbl_ha_test)
+    lbl_ha_test.set_no_show_all(True)
+    lbl_ha_test.hide()
+    lbl_ha_test.get_style_context().add_class("dictastt-settings-subtitle")
+    card_ha_test["add_widget"](lbl_ha_test)
 
-    # ── Pestaña 5: Escritorio ──────────────────────────────────────────
-    tab_desk = _make_tab_builder(Gtk, notebook, i18n.t("settings.tab.desktop"))
-    chk_sound = tab_desk["add_check"](
-        i18n.t("settings.feedback_sound"),
-        app.cfg.get("feedback_sound", True),
-        i18n.t("settings.feedback_sound.tip"),
-    )
-    chk_notify = tab_desk["add_check"](
-        i18n.t("settings.feedback_notify"),
-        app.cfg.get("feedback_notify", True),
-        i18n.t("settings.feedback_notify.tip"),
-    )
-    chk_paste = tab_desk["add_check"](
-        i18n.t("settings.auto_paste"),
-        app.cfg.get("auto_paste", False),
-        i18n.t("settings.auto_paste.tip"),
-    )
-    c_insert = tab_desk["add_combo"](
-        i18n.t("settings.insert_method"),
-        ["clipboard", "type"],
-        app.cfg.get("insert_method", "clipboard"),
-        tooltip=i18n.t("settings.insert_method.tip"),
-    )
-    tab_desk["add_separator"]()
-    dicc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    btn_dicc = Gtk.Button(label=i18n.t("settings.dictionary"))
-    btn_dicc.set_tooltip_text(i18n.t("settings.dictionary.tip"))
-    dicc_row.pack_start(btn_dicc, False, False, 0)
-    lbl_dicc = Gtk.Label(
-        label=i18n.t("settings.dictionary.count", count=len(app.cfg.get("replacements") or [])),
-        xalign=0,
-    )
-    lbl_dicc.set_opacity(0.75)
-    dicc_row.pack_start(lbl_dicc, True, True, 0)
-    tab_desk["add_row"](dicc_row)
+    # ── Visibilidad progresiva (solo lo relevante) ─────────────────────
+    action_guard = {"ha_on": None}
 
-    def on_dicc(*_a):
-        app._edit_replacements(lbl_dicc)
-        return False
+    def _sync_action_combo(ha_on):
+        if action_guard["ha_on"] == ha_on:
+            return
+        cur_action = c_action.get_active_id() or config.mode(app.cfg)
+        if not ha_on and cur_action == "homeassistant":
+            cur_action = "answer"
+        c_action.remove_all()
+        opts = [
+            ("answer", i18n.t("mode.answer.label")),
+            ("transcribe", i18n.t("mode.transcribe.label")),
+        ]
+        if ha_on:
+            opts.append(("homeassistant", i18n.t("mode.homeassistant.label")))
+        for opt_id, opt_label in opts:
+            c_action.append(opt_id, opt_label)
+        c_action.set_active_id(cur_action)
+        action_guard["ha_on"] = ha_on
 
-    btn_dicc.connect("clicked", on_dicc)
+    def _update_visibility(*_a):
+        ha_on = sw_ha_enabled.get_active()
+        _sync_action_combo(ha_on)
+        page_ha["scrolled"].set_visible(ha_on)
+        if not ha_on and stack.get_visible_child() == page_ha["scrolled"]:
+            stack.set_visible_child_name("general")
 
-    # Pie discreto con la versión
-    footer = Gtk.Label(label=i18n.t("settings.version_footer", version=__version__), xalign=1)
-    footer.set_opacity(0.55)
-    area.pack_start(footer, False, False, 0)
+        row_insert.set_visible(sw_paste.get_active())
+
+        vad_on = sw_vad.get_active()
+        row_vad_silence.set_visible(vad_on)
+        row_vad_wait.set_visible(vad_on)
+
+        row_ptt_key.set_visible(sw_ptt.get_active())
+
+        stt_id = c_stt.get_active_id() or "local"
+        is_local = stt_id == "local"
+        row_whisper.set_visible(is_local)
+        row_whisper_cache.set_visible(is_local)
+        row_whisper_idle.set_visible(is_local and (c_whisper_cache.get_active_id() == "idle"))
+        row_or_stt.set_visible(stt_id == "openrouter")
+
+        tts_id = c_tts.get_active_id() or "off"
+        row_or_tts.set_visible(tts_id == "openrouter")
+        row_or_tts_voice.set_visible(tts_id == "openrouter")
+
+        web_id = c_web_backend.get_active_id() or "openrouter"
+        row_searxng_url.set_visible(web_id == "searxng")
+        row_searxng_test.set_visible(web_id == "searxng")
+
+        hud_on = sw_hud.get_active()
+        row_hud_always.set_visible(hud_on)
+        row_hud_pos.set_visible(hud_on)
+
+    for sw in (sw_ha_enabled, sw_paste, sw_vad, sw_ptt, sw_hud):
+        sw.connect("notify::active", _update_visibility)
+    for combo in (c_stt, c_whisper_cache, c_tts, c_web_backend):
+        combo.connect("changed", _update_visibility)
 
     # ── Acciones asíncronas (protegidas contra widgets destruidos) ─────
     def _typed_keys():
@@ -506,7 +804,7 @@ def open_settings_dialog(app, Gtk, GLib):
         if closed["value"]:
             return False
         btn_refresh_models.set_sensitive(False)
-        lbl_models_status.set_text(i18n.t("settings.models_loading"))
+        _set_status_label(lbl_models_status, i18n.t("settings.models_loading"))
         ks = _typed_keys()
 
         def aplicar(data):
@@ -521,8 +819,14 @@ def open_settings_dialog(app, Gtk, GLib):
             finally:
                 voice_guard["updating"] = False
             _sync_tts_voices(auto_pick=False)
-            lbl_models_status.set_text(
-                i18n.t("settings.models_loaded", llm=len(data["llm"]), stt=len(data["stt"]), tts=len(data["tts"]))
+            _set_status_label(
+                lbl_models_status,
+                i18n.t(
+                    "settings.models_loaded",
+                    llm=len(data["llm"]),
+                    stt=len(data["stt"]),
+                    tts=len(data["tts"]),
+                ),
             )
             btn_refresh_models.set_sensitive(True)
             return False
@@ -530,7 +834,7 @@ def open_settings_dialog(app, Gtk, GLib):
         def fallo(msg):
             if closed["value"]:
                 return False
-            lbl_models_status.set_text(msg)
+            _set_status_label(lbl_models_status, msg)
             btn_refresh_models.set_sensitive(True)
             return False
 
@@ -553,7 +857,7 @@ def open_settings_dialog(app, Gtk, GLib):
         if not frase or closed["value"]:
             return False
         btn_ha.set_sensitive(False)
-        lbl_ha_test.set_text(i18n.t("settings.ha_test.sending"))
+        _set_status_label(lbl_ha_test, i18n.t("settings.ha_test.sending"))
         ks = _typed_keys()
         test_cfg = dict(
             app.cfg,
@@ -565,7 +869,7 @@ def open_settings_dialog(app, Gtk, GLib):
         def done(t):
             if closed["value"]:
                 return False
-            lbl_ha_test.set_text(t)
+            _set_status_label(lbl_ha_test, t)
             btn_ha.set_sensitive(True)
             return False
 
@@ -589,7 +893,7 @@ def open_settings_dialog(app, Gtk, GLib):
         test_cfg = dict(app.cfg, ha_url=e_ha_url.get_text().strip() or app.cfg.get("ha_url", ""))
         actual = c_ha_agent.get_active_id() or ""
         btn_agents.set_sensitive(False)
-        lbl_agents.set_text(i18n.t("settings.ha_agents.loading"))
+        _set_status_label(lbl_agents, i18n.t("settings.ha_agents.loading"))
 
         def aplicar(pares):
             if closed["value"]:
@@ -605,14 +909,14 @@ def open_settings_dialog(app, Gtk, GLib):
                     c_ha_agent.append(eid, f"{nombre} — {eid}")
             if actual:
                 c_ha_agent.set_active_id(actual)
-            lbl_agents.set_text(i18n.t("settings.ha_agents.found", count=len(pares)))
+            _set_status_label(lbl_agents, i18n.t("settings.ha_agents.found", count=len(pares)))
             btn_agents.set_sensitive(True)
             return False
 
         def fallo(msg):
             if closed["value"]:
                 return False
-            lbl_agents.set_text(msg)
+            _set_status_label(lbl_agents, msg)
             btn_agents.set_sensitive(True)
             return False
 
@@ -636,20 +940,19 @@ def open_settings_dialog(app, Gtk, GLib):
         on_agents()
         return False
 
-    if (app.cfg.get("ha_url") or "").strip() and app.keys.get("HA_TOKEN"):
+    if (config.ha_enabled(app.cfg)
+            and (app.cfg.get("ha_url") or "").strip()
+            and app.keys.get("HA_TOKEN")):
         agents_timer["id"] = GLib.timeout_add(400, on_agents_timer)
 
     def on_probe(*_a):
         if closed["value"]:
             return False
         btn_probe.set_sensitive(False)
-        lbl_probe.set_text(i18n.t("settings.probe.running"))
+        _set_status_label(lbl_probe, i18n.t("settings.probe.running"))
         ks = _typed_keys()
         test_cfg = dict(app.cfg)
         test_cfg["stt_backend"] = c_stt.get_active_id()
-        test_cfg["action"] = c_action.get_active_id()
-        test_cfg["ha_url"] = e_ha_url.get_text().strip()
-        test_cfg["ha_agent"] = c_ha_agent.get_active_id() or ""
         modelo = _combo_entry_text(c_or_llm) or config.DEFAULTS["openrouter_llm_model"]
         test_cfg["openrouter_llm_model"] = modelo
         stt_now, tts_now = c_stt.get_active_id(), c_tts.get_active_id()
@@ -657,19 +960,12 @@ def open_settings_dialog(app, Gtk, GLib):
         def done(text):
             if closed["value"]:
                 return False
-            lbl_probe.set_text(text)
+            _set_status_label(lbl_probe, text)
             btn_probe.set_sensitive(True)
             return False
 
         def worker():
             msgs = []
-            if test_cfg["action"] == "homeassistant":
-                try:
-                    msgs.append("Home Assistant: " + ha_ping(test_cfg, ks))
-                except Exception as e:
-                    msgs.append(f"Home Assistant: {e}")
-                GLib.idle_add(done, " · ".join(msgs))
-                return
             if ks.get("OPENROUTER_API_KEY"):
                 try:
                     ask_openrouter([{"role": "user", "content": "Responde solo: ok"}], test_cfg, ks)
@@ -691,13 +987,13 @@ def open_settings_dialog(app, Gtk, GLib):
         if closed["value"]:
             return False
         btn_test_searxng.set_sensitive(False)
-        lbl_searxng_test.set_text(i18n.t("settings.searxng_testing"))
+        _set_status_label(lbl_searxng_test, i18n.t("settings.searxng_testing"))
         test_cfg = dict(app.cfg, searxng_url=e_searxng_url.get_text().strip())
 
         def done(text):
             if closed["value"]:
                 return False
-            lbl_searxng_test.set_text(text)
+            _set_status_label(lbl_searxng_test, text)
             btn_test_searxng.set_sensitive(True)
             return False
 
@@ -712,94 +1008,129 @@ def open_settings_dialog(app, Gtk, GLib):
 
     btn_test_searxng.connect("clicked", on_test_searxng)
 
-    dialog.show_all()
-    resp = dialog.run()
+    def on_response(_dlg, resp):
+        if closed["value"]:
+            return
+        closed["value"] = True
+        if agents_timer["id"]:
+            GLib.source_remove(agents_timer["id"])
+            agents_timer["id"] = 0
 
-    # Leer todo antes de marcar cerrado y destruir el diálogo
-    updates = {}
-    v = e_or.get_text().strip()
-    if v:
-        updates["OPENROUTER_API_KEY"] = v
-    v = e_ha_token.get_text().strip()
-    if v:
-        updates["HA_TOKEN"] = v
-    accion = c_action.get_active_id()
-    p_buf = tv_system_prompt.get_buffer()
-    sys_prompt = p_buf.get_text(p_buf.get_start_iter(), p_buf.get_end_iter(), False).strip()
-    raw_turns = e_context_turns.get_text().strip()
-    try:
-        context_turns = max(0, int(raw_turns))
-    except ValueError:
-        context_turns = config.DEFAULTS["context_turns"]
-    raw_web_results = e_web_results.get_text().strip()
-    try:
-        web_search_results = max(1, int(raw_web_results))
-    except ValueError:
-        web_search_results = config.DEFAULTS["web_search_results"]
-    new_cfg = {
-        "ui_language": c_ui_lang.get_active_id() or "auto",
-        "language": e_lang.get_text().strip(),
-        "audio_source": c_audio_source.get_active_id() or "",
-        "max_record_seconds": max(5, int(config._a_float(e_max_rec.get_text(), config.DEFAULTS["max_record_seconds"]))),
-        "action": accion,
-        "answer_replies": accion == "answer",
-        "ha_url": e_ha_url.get_text().strip(),
-        "ha_agent": c_ha_agent.get_active_id() or "",
-        "stt_backend": c_stt.get_active_id(),
-        "whisper_model": c_whisper.get_active_id(),
-        "openrouter_stt_model": _combo_entry_text(c_or_stt) or config.DEFAULTS["openrouter_stt_model"],
-        "tts_backend": c_tts.get_active_id(),
-        "openrouter_tts_model": _combo_entry_text(c_or_tts) or config.DEFAULTS["openrouter_tts_model"],
-        "tts_voice_openrouter": _combo_entry_text(c_or_tts_voice),
-        "openrouter_llm_model": _combo_entry_text(c_or_llm) or config.DEFAULTS["openrouter_llm_model"],
-        "context_turns": context_turns,
-        "system_prompt": sys_prompt or config.DEFAULTS["system_prompt"],
-        "web_search_backend": c_web_backend.get_active_id() or "openrouter",
-        "searxng_url": e_searxng_url.get_text().strip(),
-        "web_search_results": web_search_results,
-        "feedback_sound": chk_sound.get_active(),
-        "feedback_notify": chk_notify.get_active(),
-        "auto_paste": chk_paste.get_active(),
-        "insert_method": c_insert.get_active_id(),
-        "keep_history": chk_history.get_active(),
-        "ptt_enabled": chk_ptt.get_active(),
-        "ptt_key": c_ptt.get_active_id(),
-        "vad_stop": chk_vad.get_active(),
-        "vad_silence_s": config._a_float(e_silencio.get_text(), config.DEFAULTS["vad_silence_s"]),
-        "vad_initial_wait_s": config._a_float(e_espera.get_text(), config.DEFAULTS["vad_initial_wait_s"]),
-        "polish": chk_polish.get_active(),
-        "keep_recording": chk_keep.get_active(),
-    }
+        updates = {}
+        new_cfg = None
+        if resp == Gtk.ResponseType.OK and not getattr(app, "_quitting", False):
+            v = e_or.get_text().strip()
+            if v:
+                updates["OPENROUTER_API_KEY"] = v
+            v = e_ha_token.get_text().strip()
+            if v:
+                updates["HA_TOKEN"] = v
+            ha_is_on = sw_ha_enabled.get_active()
+            accion = c_action.get_active_id() or "answer"
+            if not ha_is_on and accion == "homeassistant":
+                accion = "answer"
+            p_buf = tv_system_prompt.get_buffer()
+            sys_prompt = p_buf.get_text(p_buf.get_start_iter(), p_buf.get_end_iter(), False).strip()
+            new_cfg = {
+                "ui_language": c_ui_lang.get_active_id() or "auto",
+                "language": e_lang.get_text().strip(),
+                "audio_source": c_audio_source.get_active_id() or "",
+                "max_record_seconds": max(5, int(sp_max_rec.get_value_as_int())),
+                "action": accion,
+                "answer_replies": accion == "answer",
+                "ha_enabled": ha_is_on,
+                "ha_url": e_ha_url.get_text().strip(),
+                "ha_agent": c_ha_agent.get_active_id() or "",
+                "stt_backend": c_stt.get_active_id() or "local",
+                "whisper_model": c_whisper.get_active_id() or config.DEFAULTS["whisper_model"],
+                "whisper_cache_mode": c_whisper_cache.get_active_id() or "keep",
+                "whisper_idle_minutes": max(1, int(sp_whisper_idle.get_value_as_int())),
+                "openrouter_stt_model": _combo_entry_text(c_or_stt) or config.DEFAULTS["openrouter_stt_model"],
+                "tts_backend": c_tts.get_active_id() or "off",
+                "openrouter_tts_model": _combo_entry_text(c_or_tts) or config.DEFAULTS["openrouter_tts_model"],
+                "tts_voice_openrouter": _combo_entry_text(c_or_tts_voice),
+                "openrouter_llm_model": _combo_entry_text(c_or_llm) or config.DEFAULTS["openrouter_llm_model"],
+                "context_turns": max(0, int(sp_context_turns.get_value_as_int())),
+                "system_prompt": sys_prompt or config.DEFAULTS["system_prompt"],
+                "web_search_backend": c_web_backend.get_active_id() or "openrouter",
+                "searxng_url": e_searxng_url.get_text().strip(),
+                "web_search_results": max(1, int(sp_web_results.get_value_as_int())),
+                "feedback_sound": sw_sound.get_active(),
+                "feedback_notify": sw_notify.get_active(),
+                "hud_enabled": sw_hud.get_active(),
+                "hud_always_visible": sw_hud_always.get_active(),
+                "hud_position": c_hud_pos.get_active_id() or "bottom-center",
+                "start_minimized": sw_start_min.get_active(),
+                "auto_paste": sw_paste.get_active(),
+                "insert_method": c_insert.get_active_id() or "clipboard",
+                "keep_history": sw_history.get_active(),
+                "ptt_enabled": sw_ptt.get_active(),
+                "ptt_key": c_ptt.get_active_id() or "Scroll_Lock",
+                "vad_stop": sw_vad.get_active(),
+                "vad_silence_s": round(float(sp_silencio.get_value()), 2),
+                "vad_initial_wait_s": round(float(sp_espera.get_value()), 1),
+                "polish": sw_polish.get_active(),
+                "keep_recording": sw_keep.get_active(),
+            }
 
-    closed["value"] = True
-    if agents_timer["id"]:
-        GLib.source_remove(agents_timer["id"])
-        agents_timer["id"] = 0
-    dialog.destroy()
+        app._unregister_dialog(dialog)
+        app._settings_dialog = None
+        dialog.destroy()
 
-    if resp != Gtk.ResponseType.OK:
-        return False
-    if updates:
-        try:
-            config.save_keys(updates)
-            app.keys.update(updates)
-        except Exception as e:
-            app.status.set_text(i18n.t("settings.keys_save_error", error=e))
-            return False
+        if new_cfg is None or getattr(app, "_quitting", False):
+            return
+        if updates:
+            try:
+                config.save_keys(updates)
+                app.keys.update(updates)
+            except Exception as e:
+                app.status.set_text(i18n.t("settings.keys_save_error", error=e))
+                return
 
-    old_ptt = (bool(app.cfg.get("ptt_enabled", False)), app.cfg.get("ptt_key", "Scroll_Lock"))
-    old_ui_lang = app.cfg.get("ui_language", "auto")
+        old_ptt = (bool(app.cfg.get("ptt_enabled", False)), app.cfg.get("ptt_key", "Scroll_Lock"))
+        old_hud = (
+            bool(app.cfg.get("hud_enabled", True)),
+            bool(app.cfg.get("hud_always_visible", False)),
+            app.cfg.get("hud_position", "bottom-center"),
+        )
+        old_whisper_model = app.cfg.get("whisper_model", config.DEFAULTS["whisper_model"])
+        old_ui_lang = app.cfg.get("ui_language", "auto")
 
-    app.cfg.update(new_cfg)
-    config.save_config(app.cfg)
-    app._sync_modo()
-    app._update_stt_indicator()
-    app._apply_i18n()
-    if (bool(new_cfg["ptt_enabled"]), new_cfg["ptt_key"]) != old_ptt:
-        app._restart_ptt()
-    if new_cfg["ui_language"] != old_ui_lang:
-        i18n.set_language(new_cfg["ui_language"])
+        app.cfg.update(new_cfg)
+        config.save_config(app.cfg)
+        if (new_cfg["stt_backend"] != "local"
+                or new_cfg["whisper_model"] != old_whisper_model
+                or new_cfg["whisper_cache_mode"] == "unload"):
+            unload_whisper_models()
+        elif new_cfg["whisper_cache_mode"] == "idle":
+            configure_whisper_idle_unload(new_cfg["whisper_idle_minutes"])
+        else:
+            configure_whisper_idle_unload(None)
+        if new_cfg["ui_language"] != old_ui_lang:
+            i18n.set_language(new_cfg["ui_language"])
+        app._sync_modo()
+        app._update_stt_indicator()
         app._apply_i18n()
+        if (bool(new_cfg["ptt_enabled"]), new_cfg["ptt_key"]) != old_ptt:
+            app._restart_ptt()
+        app.hud.apply_config(
+            preview=(
+                bool(new_cfg["hud_enabled"]),
+                bool(new_cfg["hud_always_visible"]),
+                new_cfg["hud_position"],
+            ) != old_hud
+        )
+        app._sync_hud_tray()
 
-    app.status.set_text(i18n.t("settings.saved_keys" if updates else "settings.saved"))
+        app.status.set_text(i18n.t("settings.saved_keys" if updates else "settings.saved"))
+
+    def on_delete_event(*_a):
+        dialog.response(Gtk.ResponseType.CANCEL)
+        return True
+
+    dialog.connect("response", on_response)
+    dialog.connect("delete-event", on_delete_event)
+    dialog.show_all()
+    _update_visibility()
+    dialog.present()
     return False
