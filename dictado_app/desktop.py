@@ -1,0 +1,396 @@
+"""Integración con el escritorio Linux/X11: notificaciones, portapapeles, iconos, PTT y socket."""
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import config
+
+# ───────────────────────────── notificaciones ─────────────────────────────
+
+_NOTIFY = {"id": 0}
+
+
+def notify(title, body="", ms=1200):
+    """Aviso de escritorio breve y que se reemplaza a sí mismo (no se apilan).
+
+    ms: cuánto dura. Con --transient no queda en el historial del centro de notificaciones
+    y con --replace-id el siguiente aviso sustituye al anterior en vez de sumarse.
+    """
+    if not shutil.which("notify-send"):
+        return False
+    args = ["notify-send", "-a", "DictaSTT", "-i", "audio-input-microphone",
+            "-t", str(max(300, int(ms))), "-e", "-p"]
+    if _NOTIFY["id"]:
+        args += ["-r", str(_NOTIFY["id"])]
+    args += [title, body]
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+        def _guardar_id():
+            try:
+                out = proc.communicate(timeout=3)[0].strip()
+                if out.isdigit():
+                    _NOTIFY["id"] = int(out)
+            except Exception:
+                pass
+
+        threading.Thread(target=_guardar_id, daemon=True).start()
+        return True
+    except Exception:
+        return False
+
+
+# ───────────────────────────── pegar y teclear en otra ventana ─────────────────────────────
+
+def active_window_title():
+    """Título de la ventana con el foco, o None si no hay xdotool."""
+    if not shutil.which("xdotool"):
+        return None
+    try:
+        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
+                           capture_output=True, text=True, timeout=2)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def active_window_pid():
+    """PID de la ventana con el foco, o None si no hay xdotool o falla."""
+    if not shutil.which("xdotool"):
+        return None
+    try:
+        r = subprocess.run(["xdotool", "getactivewindow", "getwindowpid"],
+                           capture_output=True, text=True, timeout=2)
+        if r.returncode == 0 and r.stdout.strip().isdigit():
+            return int(r.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _ventana_ajena():
+    """False si el foco está en la propia app (para no insertarnos el texto a nosotros)."""
+    pid = active_window_pid()
+    if pid is not None:
+        return pid != os.getpid()
+    titulo = (active_window_title() or "").strip().lower()
+    return not titulo.startswith(("dictado", "dictastt"))
+
+
+def paste_clipboard():
+    """Ctrl+V en la ventana activa. False si no hay xdotool o el foco está en Dictado."""
+    if not shutil.which("xdotool") or not _ventana_ajena():
+        return False
+    try:
+        r = subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def type_text(texto):
+    """Escribe el texto tecleándolo: funciona donde Ctrl+V no (terminales, apps Electron)."""
+    if not texto or not shutil.which("xdotool") or not _ventana_ajena():
+        return False
+    try:
+        r = subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", texto],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def borrar_caracteres(n):
+    """Borra n caracteres hacia atrás (para deshacer un dictado pegado)."""
+    n = int(n or 0)
+    if n <= 0 or not shutil.which("xdotool"):
+        return False
+    n = min(n, 4000)
+    try:
+        r = subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(n),
+                            "--delay", "6", "BackSpace"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# ───────────────────────────── portapapeles ─────────────────────────────
+
+def copy_to_clipboard(text):
+    """Copia texto al portapapeles. Usa GTK (llamar desde el hilo de la GUI) y si no xclip/wl-copy."""
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")   # con typelibs de Gdk 4.0 instalados, si no se fija carga la 4
+        from gi.repository import Gdk, Gtk
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(text, -1)
+        cb.store()
+        return True
+    except Exception:
+        pass
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            try:
+                r = subprocess.run(cmd, input=text.encode(), timeout=5,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if r.returncode == 0:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+# ───────────────────────────── icono según el estado ─────────────────────────────
+
+COLORES_ESTADO = {
+    "normal": "#7dd3fc",          # azul: en reposo
+    "grabando": "#ef4444",        # rojo: grabando
+    "transcribiendo": "#f59e0b",  # ámbar: trabajando
+    "listo": "#22c55e",           # verde: terminado
+}
+
+PLANTILLA_ICONO = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1f2937"/>
+  <rect x="26" y="12" width="12" height="22" rx="6" fill="__COLOR__"/>
+  <path d="M21 30 v3 a11 11 0 0 0 22 0 v-3" fill="none" stroke="__COLOR__" stroke-width="3"
+        stroke-linecap="round"/>
+  <line x1="32" y1="44" x2="32" y2="50" stroke="__COLOR__" stroke-width="3" stroke-linecap="round"/>
+  <line x1="25" y1="51" x2="39" y2="51" stroke="__COLOR__" stroke-width="3" stroke-linecap="round"/>
+  <path d="M45 22 a8 8 0 0 1 0 11" fill="none" stroke="__COLOR__" stroke-width="2.5"
+        stroke-linecap="round" opacity="0.8"/>
+</svg>
+"""
+
+
+def generar_icono(estado):
+    """Dibuja el icono del estado en la caché y devuelve su ruta (PNG si se puede)."""
+    color = COLORES_ESTADO.get(estado, COLORES_ESTADO["normal"])
+    base = config.CACHE_DIR / f"icono-{estado}"
+    png, svg = base.with_suffix(".png"), base.with_suffix(".svg")
+    try:
+        if png.exists() and png.stat().st_size > 200:
+            return png
+        config.ensure_private_dir(config.CACHE_DIR)
+        svg.write_text(PLANTILLA_ICONO.replace("__COLOR__", color), encoding="utf-8")
+        if shutil.which("convert"):
+            subprocess.run(["convert", "-background", "none", str(svg), "-resize", "64x64", str(png)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if png.exists() and png.stat().st_size > 200:
+                return png
+        return svg
+    except Exception:
+        return None
+
+
+# ───────────────────────────── manos libres (pulsar y mantener) ─────────────────────────────
+
+PTT_KEYS = {                       # keycodes de X11 comprobados con xmodmap -pk
+    "XF86Calculator": 148,         # tecla de calculadora: la más cómoda si no la usas
+    "Scroll_Lock": 78,
+    "Control_R": 105,
+}
+
+
+def tecla_pulsada(teclado, codigo):
+    """True si esa tecla está pulsada. XQueryKeymap devuelve 32 enteros, un bit por tecla."""
+    km = teclado.query_keymap()
+    byte, bit = divmod(codigo, 8)
+    try:
+        valor = km[byte]
+    except (IndexError, TypeError):
+        return False
+    if isinstance(valor, (bytes, bytearray)):
+        valor = valor[0] if isinstance(valor, bytes) else int.from_bytes(valor, "little")
+    return bool(int(valor) & (1 << bit))
+
+
+def ptt_monitor(codigo, al_pulsar, al_soltar, parar, intervalo=0.06, al_estado=None):
+    """Vigila una tecla física mientras se mantiene pulsada.
+
+    Lee el estado del teclado en vez de hacer grabs: no roba la tecla, no interfiere con
+    Cinnamon ni con otras aplicaciones, y funciona aunque la ventana esté en la bandeja.
+    al_estado recibe "listo" o el motivo del fallo, para que la app no falle en silencio.
+    """
+    try:
+        from Xlib import display as xdisplay
+        teclado = xdisplay.Display()
+    except Exception as e:
+        if al_estado:
+            al_estado(f"no puedo conectar con el servidor gráfico ({type(e).__name__}: {e})")
+        return
+
+    def avisar(texto):
+        if al_estado:
+            try:
+                al_estado(texto)
+            except Exception:
+                pass
+
+    pulsada_antes = False
+    try:
+        avisar("listo")
+        while not parar.is_set():
+            try:
+                ahora = tecla_pulsada(teclado, codigo)
+            except Exception as e:
+                avisar(f"error leyendo el teclado ({type(e).__name__}: {e})")
+                break
+            if ahora and not pulsada_antes:
+                pulsada_antes = True
+                al_pulsar()
+            elif not ahora and pulsada_antes:
+                pulsada_antes = False
+                al_soltar()
+            parar.wait(intervalo)
+    finally:
+        try:
+            teclado.close()
+        except Exception:
+            pass
+
+
+# ───────────────────────────── socket de instancia única ─────────────────────────────
+
+def _read_socket_command(conn):
+    """Lee un comando acotado y cierra siempre; un cliente roto no mata el listener."""
+    try:
+        conn.settimeout(2)
+        return conn.recv(64).decode(errors="ignore").strip()
+    except Exception:
+        return ""
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _launch_gui():
+    """Arranca la ventana en segundo plano, desacoplada del atajo."""
+    subprocess.Popen(
+        [sys.executable, str(config.ENTRY_SCRIPT), "--gui"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ),
+    )
+
+
+def _alive(timeout=1.5):
+    """True si hay alguien escuchando en el socket. Conecta y cierra sin mandar nada."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(config.SOCK))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _deliver(text=b"toggle\n"):
+    """Manda un comando a la app en marcha. True si se ha entregado (una sola vez)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(str(config.SOCK))
+        s.sendall(text)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _wait_ready(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if config.SOCK.exists() and _alive():
+            return True
+        time.sleep(0.15)
+    return False
+
+
+_ONE_SHOT_FLAGS = frozenset({
+    "--toggle", "--cancel", "--stop-tts", "--undo", "--repeat", "--ptt-test", "--vad-monitor", "--file",
+    "--ask", "--ha", "--config", "--selftest", "--version", "-h", "--help",
+})
+
+
+def _is_gui_cmdline(args):
+    """Reconoce el script Python de la GUI, no un editor que tenga el archivo abierto."""
+    if not args or not re.fullmatch(r"python(?:3(?:\.\d+)*)?", Path(args[0]).name):
+        return False
+    script_index = None
+    for index, arg in enumerate(args[1:], start=1):
+        if arg == "dictado.py" or arg.endswith("/dictado.py"):
+            script_index = index
+            break
+        if arg in ("-c", "-m") or not arg.startswith("-"):
+            return False
+    if script_index is None:
+        return False
+    flags = {a.split("=", 1)[0] for a in args[script_index + 1:]}
+    return not bool(flags & _ONE_SHOT_FLAGS)
+
+
+def _gui_pids():
+    """PIDs de ventanas de Dictado abiertas (escaneo de /proc, sin herramientas externas)."""
+    pids = []
+    me = os.getpid()
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return pids
+    for p in entries:
+        if not p.name.isdigit() or int(p.name) == me:
+            continue
+        try:
+            args = [c.decode(errors="ignore") for c in (p / "cmdline").read_bytes().split(b"\0") if c]
+        except OSError:
+            continue
+        if _is_gui_cmdline(args):
+            pids.append(int(p.name))
+    return pids
+
+
+def send_toggle(mode=None):
+    """Manda 'toggle' (o 'toggle:<modo>') a la app; si no hay nadie escuchando, la arranca.
+
+    Cubre el caso feo: la app murió sin limpiar el socket (kill -9, cierre de sesión),
+    el fichero .sock sigue ahí y un connect daría ECONNREFUSED para siempre.
+    """
+    cmd = f"toggle:{mode}\n".encode() if mode else b"toggle\n"
+    if _deliver(cmd):
+        return 0
+
+    # alguien con la ventana abierta pero el socket sin escuchar: no abrimos otra ventana
+    if _gui_pids():
+        if _wait_ready(2.0) and _deliver(cmd):
+            return 0
+        print("[dictado] La app está abierta pero no responde al atajo; ciérrala y vuelve a probar",
+              file=sys.stderr)
+        return 1
+
+    # nadie vive: socket huérfano fuera, y arranque limpio
+    try:
+        config.SOCK.unlink(missing_ok=True)
+    except OSError:
+        pass
+    _launch_gui()
+    if not _wait_ready(8.0):
+        print("[dictado] La app no ha arrancado a tiempo; ábrela a mano una vez", file=sys.stderr)
+        return 1
+    if _deliver(cmd):
+        return 0
+    print("[dictado] La app está arrancando y aún no acepta el atajo; prueba otra vez", file=sys.stderr)
+    return 1
