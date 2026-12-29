@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -291,11 +292,13 @@ class RecorderVAD:
     - corte tras N segundos de silencio, tope de espera inicial y tope de duración
     """
 
-    def __init__(self, cfg, al_terminar=None, al_hablar=None, modelo=None):
+    def __init__(self, cfg, al_terminar=None, al_hablar=None, modelo=None, on_level=None):
         self.cfg = cfg
         self.al_terminar = al_terminar or (lambda motivo: None)
         self.al_hablar = al_hablar or (lambda: None)
         self.modelo = modelo
+        self.on_level = on_level
+        self._last_level_ts = 0.0
         self.proc = None
         self.audio = None
         self.motivo = ""
@@ -345,7 +348,17 @@ class RecorderVAD:
             crudo = self._leer_bloque()
             if crudo is None:
                 return
-            yield np.frombuffer(crudo, dtype="<i2").astype(np.float32) / 32768.0
+            bloque = np.frombuffer(crudo, dtype="<i2").astype(np.float32) / 32768.0
+            if self.on_level is not None:
+                now = time.monotonic()
+                if now - self._last_level_ts >= 0.07:
+                    self._last_level_ts = now
+                    try:
+                        rms = float(np.sqrt(np.mean(bloque * bloque)))
+                        self.on_level(rms)
+                    except Exception:
+                        pass
+            yield bloque
             if self.cancelar.is_set():
                 return
 

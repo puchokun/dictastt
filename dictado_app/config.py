@@ -19,6 +19,7 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 OPENROUTER_MODELS_CACHE = CACHE_DIR / "openrouter-models.json"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 SOCK = RUNTIME_DIR / f"dictado-{getattr(os, 'getuid', lambda: 0)()}.sock"
+LOCK_FILE = RUNTIME_DIR / f"dictado-{getattr(os, 'getuid', lambda: 0)()}.lock"
 HISTORY_FILE = STATE_DIR / "historial.jsonl"
 
 _LEGACY_SYSTEM_PROMPT = (
@@ -30,6 +31,8 @@ DEFAULTS = {
     "ui_language": "auto",               # auto | es | en (idioma de la interfaz)
     "stt_backend": "local",              # local | openrouter
     "whisper_model": "small",            # tiny, base, small, medium, large-v3-turbo
+    "whisper_cache_mode": "keep",        # keep | idle | unload
+    "whisper_idle_minutes": 5,           # minutos antes de liberar en modo idle
     "audio_source": "",                  # vacío = micrófono por defecto del sistema
     "language": "es",
     "openrouter_stt_model": "openai/whisper-large-v3-turbo",
@@ -57,12 +60,21 @@ DEFAULTS = {
     "answer_replies": True,              # antiguo; se migra a 'action' al cargar
     "action": "answer",                  # answer | transcribe | homeassistant
     "polish": False,                     # corregir la transcripción con el modelo antes de copiarla
+    "ha_enabled": False,                 # muestra/oculta el modo Casa y su pestaña de ajustes
     "ha_url": "",                        # p. ej. http://homeassistant.local:8123
     "ha_language": "es",
     "ha_agent": "",                      # agent_id concreto (vacío = el que tenga HA por defecto)
     "feedback_sound": True,              # pitido al empezar/parar de grabar
     "feedback_notify": True,             # notificación de escritorio con el estado
     "feedback_notify_ms": 1200,          # cuánto duran los avisos (ms)
+    "hud_enabled": True,                 # pastilla flotante discreta con el estado
+    "hud_position": "bottom-center",     # bottom-center | top-center | top-right | bottom-right | custom
+    "hud_always_visible": False,         # dejar pastilla compacta visible en reposo
+    "hud_x": None,                       # coordenada X personalizada al arrastrar el HUD
+    "hud_y": None,                       # coordenada Y personalizada al arrastrar el HUD
+    "hud_anchor": "left",                # left | right (anclaje horizontal al expandir/contraer)
+    "hud_right_x": None,                 # borde derecho guardado cuando hud_anchor == "right"
+    "start_minimized": False,            # iniciar oculta en la bandeja sin abrir la ventana principal
     "auto_paste": False,                 # pega el texto en la ventana con el foco (necesita xdotool)
     "insert_method": "clipboard",        # clipboard (Ctrl+V) | type (xdotool type)
     "keep_recording": False,             # guardar el WAV de la última grabación
@@ -122,6 +134,11 @@ def load_config():
                 guardado["action"] = "transcribe"
             if guardado.get("system_prompt") == _LEGACY_SYSTEM_PROMPT:
                 guardado["system_prompt"] = DEFAULTS["system_prompt"]
+            if "ha_enabled" not in guardado:
+                guardado["ha_enabled"] = bool(
+                    (guardado.get("ha_url") or "").strip()
+                    or guardado.get("action") == "homeassistant"
+                )
             cfg.update(guardado)
         except Exception as e:  # config rota: seguimos con defaults
             print(f"[dictado] config.json ilegible ({e}); uso valores por defecto", file=sys.stderr)
@@ -150,6 +167,18 @@ def mode(cfg):
     if m in ("answer", "transcribe", "homeassistant"):
         return m
     return "answer" if cfg.get("answer_replies", True) else "transcribe"
+
+
+def ha_enabled(cfg):
+    """True si la integración con Home Assistant está habilitada en la interfaz."""
+    return bool(cfg.get("ha_enabled", False))
+
+
+def available_modes(cfg):
+    """Modos visibles en la ventana principal, bandeja, HUD y ajustes."""
+    if ha_enabled(cfg):
+        return ("answer", "transcribe", "homeassistant")
+    return ("answer", "transcribe")
 
 
 def needs_llm(cfg):

@@ -2,6 +2,7 @@
 
 import base64
 from datetime import datetime
+import gc
 import json
 import os
 import re
@@ -37,31 +38,136 @@ def _http_json(url, payload, headers, timeout=60):
 
 _whisper_models = {}
 _whisper_lock = threading.Lock()
+_whisper_idle_timer = None
+_whisper_in_use = 0
+_whisper_gen = 0
+
+
+def _cancel_whisper_timer_locked():
+    global _whisper_idle_timer
+    timer = _whisper_idle_timer
+    _whisper_idle_timer = None
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+
+
+def unload_whisper_models(force=False):
+    """Libera los modelos Whisper en RAM y cancela el temporizador de inactividad."""
+    global _whisper_gen
+    with _whisper_lock:
+        if not force and _whisper_in_use > 0:
+            return False
+        _cancel_whisper_timer_locked()
+        if not _whisper_models:
+            return False
+        _whisper_models.clear()
+        _whisper_gen += 1
+    gc.collect()
+    return True
+
+
+def _schedule_whisper_idle_locked(minutes):
+    global _whisper_idle_timer
+    _cancel_whisper_timer_locked()
+    if minutes is None or not _whisper_models or _whisper_in_use > 0:
+        return
+    try:
+        delay_s = max(1.0, float(minutes) * 60.0)
+    except (TypeError, ValueError):
+        delay_s = 300.0
+    gen = _whisper_gen
+
+    def _expire():
+        global _whisper_idle_timer, _whisper_gen
+        cleared = False
+        with _whisper_lock:
+            _whisper_idle_timer = None
+            if _whisper_gen == gen and _whisper_in_use == 0 and _whisper_models:
+                _whisper_models.clear()
+                _whisper_gen += 1
+                cleared = True
+        if cleared:
+            gc.collect()
+
+    timer = threading.Timer(delay_s, _expire)
+    timer.daemon = True
+    _whisper_idle_timer = timer
+    timer.start()
+
+
+def configure_whisper_idle_unload(minutes):
+    """Programa o cancela (minutes=None) la descarga automática por inactividad."""
+    with _whisper_lock:
+        _schedule_whisper_idle_locked(minutes)
 
 
 def transcribe_local(path, cfg):
     """faster-whisper local, CPU int8. La primera vez descarga el modelo de Hugging Face."""
+    global _whisper_in_use, _whisper_gen
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         raise RuntimeError("Falta faster-whisper: instálalo en el venv (.venv/bin/pip install faster-whisper)")
     name = cfg["whisper_model"]
+    cache_mode = cfg.get("whisper_cache_mode", "keep")
+    if cache_mode not in ("keep", "idle", "unload"):
+        cache_mode = "keep"
+    idle_mins = cfg.get("whisper_idle_minutes", 5)
+
+    evicted = False
+    model = None
     with _whisper_lock:
-        model = _whisper_models.get(name)
-        if model is None:
-            model = WhisperModel(name, device="cpu", compute_type="int8",
-                                 download_root=str(config.CACHE_DIR / "models"))
-            _whisper_models[name] = model
-    lang = cfg.get("language") or None
-    fuente = path if hasattr(path, "shape") else str(path)   # acepta numpy o ruta
-    segments, _info = model.transcribe(
-        fuente,
-        language=lang,
-        vad_filter=True,
-        beam_size=1,
-        condition_on_previous_text=False,
-    )
-    return " ".join(s.text.strip() for s in segments).strip()
+        _cancel_whisper_timer_locked()
+        _whisper_in_use += 1
+        try:
+            model = None if cache_mode == "unload" else _whisper_models.get(name)
+            if model is None:
+                if _whisper_models:
+                    _whisper_models.clear()
+                    _whisper_gen += 1
+                    evicted = True
+                model = WhisperModel(name, device="cpu", compute_type="int8",
+                                     download_root=str(config.CACHE_DIR / "models"))
+                if cache_mode != "unload":
+                    _whisper_models[name] = model
+                    _whisper_gen += 1
+        except Exception:
+            _whisper_in_use -= 1
+            if cache_mode == "idle" and _whisper_in_use == 0 and _whisper_models:
+                _schedule_whisper_idle_locked(idle_mins)
+            raise
+
+    if evicted:
+        gc.collect()
+
+    should_gc = False
+    try:
+        lang = cfg.get("language") or None
+        fuente = path if hasattr(path, "shape") else str(path)   # acepta numpy o ruta
+        segments, _info = model.transcribe(
+            fuente,
+            language=lang,
+            vad_filter=True,
+            beam_size=1,
+            condition_on_previous_text=False,
+        )
+        return " ".join(s.text.strip() for s in segments).strip()
+    finally:
+        model = None
+        with _whisper_lock:
+            _whisper_in_use = max(0, _whisper_in_use - 1)
+            if cache_mode == "unload":
+                if _whisper_in_use == 0:
+                    _whisper_models.clear()
+                    _whisper_gen += 1
+                should_gc = True
+            elif cache_mode == "idle" and _whisper_in_use == 0 and _whisper_models:
+                _schedule_whisper_idle_locked(idle_mins)
+        if should_gc:
+            gc.collect()
 
 
 def transcribe_openrouter(path, cfg, keys):

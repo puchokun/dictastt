@@ -1,5 +1,6 @@
 """Integración con el escritorio Linux/X11: notificaciones, portapapeles, iconos, PTT y socket."""
 
+import fcntl
 import os
 import re
 import shutil
@@ -73,6 +74,24 @@ def active_window_pid():
     except Exception:
         pass
     return None
+
+
+def activate_window_xid(xid):
+    """Activa una ventana X11 por XID usando xdotool (evita que Cinnamon solo parpadee)."""
+    try:
+        win_id = int(xid)
+    except (TypeError, ValueError):
+        return False
+    if win_id <= 0 or not shutil.which("xdotool"):
+        return False
+    try:
+        subprocess.Popen(
+            ["xdotool", "windowactivate", str(win_id)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def _ventana_ajena():
@@ -361,6 +380,46 @@ def _gui_pids():
         if _is_gui_cmdline(args):
             pids.append(int(p.name))
     return pids
+
+
+def acquire_instance_lock():
+    """Adquiere un bloqueo exclusivo no bloqueante (flock) para evitar dos instancias GUI."""
+    try:
+        config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        fd = os.open(config.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+    except OSError:
+        pass
+    return fd
+
+
+def release_instance_lock(fd):
+    """Libera y cierra el descriptor del bloqueo de instancia única."""
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def send_toggle(mode=None):
