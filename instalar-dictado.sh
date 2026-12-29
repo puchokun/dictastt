@@ -81,7 +81,7 @@ Terminal=false
 Categories=Utility;
 Keywords=dictado;voz;whisper;stt;speech;
 StartupNotify=false
-StartupWMClass=dictado.py
+StartupWMClass=DictaSTT
 EOF
 chmod 644 "$APPS_DIR/dictado.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true

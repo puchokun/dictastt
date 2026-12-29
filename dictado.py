@@ -110,6 +110,7 @@ from dictado_app.desktop import (  # noqa: F401
     _read_socket_command,
     _ventana_ajena,
     _wait_ready,
+    acquire_instance_lock,
     active_window_title,
     borrar_caracteres,
     copy_to_clipboard,
@@ -117,6 +118,7 @@ from dictado_app.desktop import (  # noqa: F401
     notify,
     paste_clipboard,
     ptt_monitor,
+    release_instance_lock,
     send_toggle,
     tecla_pulsada,
     type_text,
@@ -240,6 +242,7 @@ def main():
     parser = argparse.ArgumentParser(description="DictaSTT: voz → texto → respuesta (Linux Mint)")
     parser.add_argument("--version", action="version", version=f"DictaSTT {__version__}")
     parser.add_argument("--gui", action="store_true", help="(interno) abre la ventana")
+    parser.add_argument("--minimized", action="store_true", help="inicia oculta en la bandeja del sistema")
     parser.add_argument("--toggle", action="store_true", help="atajo global: empezar/parar de grabar")
     parser.add_argument("--mode", choices=["answer", "transcribe", "homeassistant"],
                         help="con --toggle: cambia al modo indicado antes de grabar")
@@ -268,6 +271,8 @@ def main():
     os.umask(0o077)
     secure_storage()
     cfg = load_config()
+    if args.minimized:
+        cfg["start_minimized"] = True
     i18n.set_language(cfg.get("ui_language", "auto"))
     if args.config:
         return cmd_config()
@@ -421,7 +426,17 @@ def main():
         return 0 if _deliver(b"repeat\n") else 1
     if _deliver(b"show\n"):
         return 0            # instancia única: ya había una ventana, la hemos enfocado
-    return run_gui(cfg, keys)
+    lock_fd = acquire_instance_lock()
+    if lock_fd is None:
+        if _wait_ready(2.0) and _deliver(b"show\n"):
+            return 0
+        print("[dictado] DictaSTT ya está abierto o arrancando; no se abre otra instancia.",
+              file=sys.stderr)
+        return 1
+    try:
+        return run_gui(cfg, keys)
+    finally:
+        release_instance_lock(lock_fd)
 
 
 if __name__ == "__main__":

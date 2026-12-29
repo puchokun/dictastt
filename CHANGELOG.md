@@ -3,6 +3,29 @@
 Todos los cambios notables de **DictaSTT** se documentan en este archivo.
 Este proyecto sigue [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-29
+
+Segunda versión con HUD flotante, rediseño de la ventana principal y Configuración, Home Assistant opcional y gestión de RAM de Whisper local.
+
+### Añadido
+- **HUD flotante discreto** (`dictado_app/hud.py`): pastilla redondeada siempre visible sin robar foco (`NOTIFICATION`), tamaño constante en estados activos (`360 × 42 px`), medidor de nivel de voz en vivo de 5 barras (VAD), modo compacto en reposo opcional (`hud_always_visible`), arrastre con ratón con persistencia de posición y anclaje automático al borde derecho (`hud_anchor="right"`), menú contextual con botón derecho (cambio de modo, abrir ventana, ocultar HUD) e interruptor en la bandeja del sistema.
+- **Inicio minimizado en la bandeja**: opción `start_minimized` en Configuración (*Escritorio y HUD*) y flag CLI `--minimized` (compatible con detección de instancia GUI).
+- **Integración opcional de Home Assistant (`ha_enabled`)**: desactivada por defecto para instalaciones limpias, con migración automática a `true` si ya había `ha_url` o `action == "homeassistant"` configurados; oculta dinámicamente la pestaña *Home Assistant*, el botón `🏠 Casa`, el menú de bandeja, el menú del HUD y el selector de acción por defecto.
+- **Gestión de RAM del modelo Whisper local**: modos configurables `whisper_cache_mode` (`keep`, `idle`, `unload`) y `whisper_idle_minutes` (por defecto `5`), descarga automática del modelo anterior al cambiar de tamaño o salir de STT local y liberación al cerrar la app.
+- **Bloqueo de instancia única a nivel de kernel** (`fcntl.flock` en `LOCK_FILE`, `acquire_instance_lock` / `release_instance_lock` en `desktop.py`) para evitar procesos duplicados y doble icono en la bandeja.
+
+### Cambiado
+- **Configuración rediseñada** (`dictado_app/settings_dialog.py`): barra lateral `Gtk.StackSidebar` + `Gtk.Stack` en 6 secciones lógicas (*General*, *Audio y grabación*, *Transcripción y voz*, *IA y búsqueda*, *Escritorio y HUD*, *Home Assistant*), tarjetas adaptativas al tema GTK, `Gtk.Switch` con subtítulos, `Gtk.SpinButton` numéricos, divulgación progresiva y manejo no modal por eventos (sin `dialog.run()`).
+- **Ventana principal rediseñada** (`dictado_app/gui.py`): cabecera simplificada con 4 botones simbólicos agrupados (`Nuevo`, `Copiar`, `Historial`, `Configuración`), tarjeta de conversación redondeada, selector segmentado de modo, chips etiquetados (`🔊 Voz`, botón contextual rojo `🔇` solo mientras habla, `🌐 Web`, `📋 Auto-copiar`), botón de grabación con estilos nativos y barra inferior con indicador de estado y atajo.
+- Traducciones actualizadas con paridad completa en `locales/es.json` y `locales/en.json`, y suite ampliada a 56 tests unitarios.
+
+### Corregido
+- **Restauración al frente desde la bandeja en Cinnamon/X11**: uso de marca temporal real del servidor X11 (`GdkX11.x11_get_server_time`) y fallback `activate_window_xid()` (`xdotool windowactivate`) para evitar que la ventana quede parpadeando en segundo plano (`DEMANDS_ATTENTION`).
+- **Identidad de la aplicación en la barra de tareas**: `GLib.set_prgname("DictaSTT")`, `Gdk.set_program_class("DictaSTT")`, icono de ventana desde `dictado.svg` y `StartupWMClass=DictaSTT` en `instalar-dictado.sh` (ya no aparece como `dictado.py`).
+- **Protección contra cambios accidentales con la rueda del ratón** en Configuración (`ComboBoxText` y `SpinButton` dejan pasar el desplazamiento al contenedor).
+- **Cierre limpio con Configuración abierta y desmontaje seguro de la bandeja**: `quit()` cierra diálogos abiertos, pasa `AppIndicator3` a estado `PASSIVE` antes de salir (y en fallback a `Gtk.StatusIcon`), destruye HUD/ventana y descarga Whisper.
+- Botón **Probar clave** en OpenRouter corregido (se elimina rama obsoleta de HA) y etiquetas de estado vacías ocultas hasta mostrar resultado.
+
 ## [0.1.0] - 2026-12-29
 
 Primera versión de prueba publicable.

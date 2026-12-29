@@ -21,20 +21,21 @@ Ctrl+Alt+D → graba (micro) → Ctrl+Alt+D → transcribe → texto o respuesta
 dictado.py                  # Punto de entrada CLI y re-exportación compatible
 dictado-toggle              # Script lanzador para el atajo global
 dictado_app/
-  ├── __init__.py           # Versión de la aplicación (0.1.0)
+  ├── __init__.py           # Versión de la aplicación (0.2.0)
   ├── config.py             # Rutas, permisos 600/700, config.json y keys.env (multiplataforma)
   ├── i18n.py               # Catálogos de idioma en JSON con fallback a 'es' (multiplataforma)
   ├── history.py            # Diccionario de reemplazos e historial JSONL (multiplataforma)
   ├── backends.py           # STT, LLM (OpenRouter + catálogos/voces), búsqueda web, HA y fecha/hora
   ├── audio.py              # Grabación, selector de micro, Silero VAD, tonos y TTS en streaming
-  ├── desktop.py            # X11/xdotool, portapapeles, notificaciones, iconos, PTT y socket Unix
-  ├── settings_dialog.py    # Diálogo de Configuración organizado en 5 pestañas (Gtk.Notebook)
+  ├── desktop.py            # X11/xdotool, activación de ventana, bloqueo flock, portapapeles, notificaciones, PTT y socket Unix
+  ├── hud.py                # Pastilla flotante GTK3 (estado, nivel de voz, modo compacto y menú)
+  ├── settings_dialog.py    # Diálogo de Configuración con barra lateral en 6 secciones (Gtk.StackSidebar)
   └── gui.py                # Ventana principal GTK3 y bandeja del sistema
 locales/
   ├── es.json               # Interfaz en español
   └── en.json               # Interfaz en inglés
 tests/
-  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (43 tests)
+  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (56 tests)
 ```
 
 Para añadir un nuevo idioma a la interfaz, basta con copiar [locales/en.json](locales/en.json) como
@@ -96,9 +97,12 @@ Teclado → Atajos).
 
 ## Uso
 
-- **Indicador de motor STT siempre visible**: el subtítulo de la cabecera (y el tooltip de la bandeja)
-  muestra en todo momento qué motor y modelo están transcribiendo (`💻 STT local · small` o
-  `☁️ STT OpenRouter · …`), actualizándose al instante al guardar Configuración.
+- **Ventana principal rediseñada**: cabecera limpia con 4 botones simbólicos agrupados (`Nuevo`, `Copiar`, `Historial`, `Configuración`), subtítulo con el motor STT activo en todo momento (`💻 STT local · small` o `☁️ STT OpenRouter · …`), tarjeta de conversación redondeada, selector segmentado de modo, chips rápidos etiquetados (`🔊 Voz`, botón contextual rojo `🔇` solo mientras habla, `🌐 Web`, `📋 Auto-copiar`), botón principal de grabación y barra inferior con indicador de estado y atajo.
+- **HUD flotante discreto** (`hud.py`):
+  - Pastilla redondeada siempre encima y sin robar foco (`NOTIFICATION`), con tamaño constante en estados activos (`360 × 42 px`) y medidor de nivel de voz en vivo de 5 barras en modo VAD.
+  - Modo compacto en reposo opcional (`hud_always_visible`) para lanzar dictados con un clic sin perder el foco del cursor.
+  - Arrastrable con el ratón: guarda su posición y se ancla automáticamente al borde derecho cuando la sueltas en la mitad derecha del monitor para no desplazarse al encoger.
+  - Menú contextual con clic derecho (cambio de modo, abrir ventana principal, ocultar HUD) e interruptor **Mostrar HUD flotante** en la bandeja del sistema.
 - **Copiar texto desde la pantalla**:
   - Botón compacto **`📋`** justo al lado de cada transcripción, texto pulido, respuesta de Home
     Assistant y respuesta del LLM.
@@ -118,26 +122,19 @@ Teclado → Atajos).
     - **OpenRouter**: usa el plugin nativo `"plugins": [{"id": "web"}]` sin infraestructura extra.
     - **SearXNG**: consulta tu instancia local con `format=json` (coste 0 €) e incluye botón
       **Probar SearXNG**.
-- **Tres modos** con botones en la ventana principal (💬 Responder · ✍️ Solo texto · 🏠 Casa), en el
-  submenú «Al dictar» de la bandeja o mediante atajo directo (`Ctrl+Alt+S` / `Ctrl+Alt+A`):
+- **Modos de uso** con botones segmentados en la ventana principal (💬 Responder · ✍️ Solo texto · y 🏠 Casa si Home Assistant está habilitado), en el menú de la bandeja/HUD o mediante atajo directo (`Ctrl+Alt+S` / `Ctrl+Alt+A`):
   - `answer` — responde el LLM (OpenRouter) enviando hasta `context_turns` turnos previos (por
     defecto 3; `0` sin memoria; un número alto envía toda la sesión actual).
   - `transcribe` — solo transcribe y copia el texto (no gasta tokens ni necesita clave con STT local).
-  - `homeassistant` — manda la frase a **Home Assistant (Assist)** y te enseña su respuesta.
-- **Botón ⚙ Configuración** organizado en **5 pestañas** (`Gtk.Notebook`):
-  - **General**: acción al dictar, **idioma de la interfaz** (`auto`, `es`, `en`, con cambio en vivo),
-    idioma del dictado (independiente de la UI), pulido de texto, historial local y guardar último audio.
-  - **Voz y micro**: selector de **micrófono** (`pactl`), **duración máxima** (`max_record_seconds`),
-    backend STT, modelo local Whisper, modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter
-    (editable), desplegable dinámico **Voz TTS (OpenRouter)**, **Silero VAD** y **Manos libres (PTT)**.
-  - **Modelos y claves**: selector editable del modelo LLM de OpenRouter con botón
-    **Actualizar modelos** (descarga y cachea los catálogos LLM, STT y TTS + voces durante 24 h),
-    **prompt del sistema**, **contexto (turnos anteriores)**, clave de OpenRouter (con botón
-    mostrar/ocultar), prueba de clave y sección **Búsqueda web**.
-  - **Home Assistant**: URL, token de larga duración, selector de agente, **Buscar agentes** y
-    **Probar frase en HA** (con salida visible en la misma pestaña).
-  - **Escritorio**: pitidos, notificaciones, auto-pegado, método de inserción (`clipboard`/`type`) y
-    acceso al **Diccionario…**.
+  - `homeassistant` — manda la frase a **Home Assistant (Assist)** y te enseña su respuesta (opcional;
+    desactivado por defecto en instalaciones nuevas y migrado automáticamente si ya tenías `ha_url`).
+- **Botón ⚙ Configuración** con **barra lateral en 6 secciones** (`Gtk.StackSidebar` + `Gtk.Stack`, no modal y protegido contra cambios accidentales con la rueda del ratón):
+  - **General**: acción al dictar, interruptor para habilitar u ocultar **Home Assistant**, **idioma de la interfaz** (`auto`, `es`, `en`, con cambio en vivo), idioma del dictado (independiente de la UI), pulido de texto, historial local y guardar último audio.
+  - **Audio y grabación**: selector de **micrófono** (`pactl`), **duración máxima** (`max_record_seconds`), **Silero VAD** y **Manos libres (PTT)**.
+  - **Transcripción y voz**: backend STT, modelo local Whisper, **gestión de RAM de Whisper local** (`keep` / `idle` / `unload` y minutos de espera), modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter (editable) y desplegable dinámico **Voz TTS (OpenRouter)**.
+  - **IA y búsqueda**: selector editable del modelo LLM de OpenRouter con botón **Actualizar modelos** (descarga y cachea los catálogos LLM, STT y TTS + voces durante 24 h), **prompt del sistema**, **contexto (turnos anteriores)**, clave de OpenRouter (con botón mostrar/ocultar), prueba de clave y sección **Búsqueda web**.
+  - **Escritorio y HUD**: pitidos, notificaciones, **iniciar minimizada en la bandeja**, ajustes del **HUD flotante** (activar, modo compacto en reposo, posición), auto-pegado, método de inserción (`clipboard`/`type`) y acceso al **Diccionario…**.
+  - **Home Assistant** *(solo visible si está habilitado en General)*: URL, token de larga duración, selector de agente, **Buscar agentes** y **Probar frase en HA** (con salida visible en la misma sección).
 - **Modo diccionario** (`transcribe`): al parar, el texto queda en el portapapeles. Si tienes
   `xdotool` y activas «Pegar el texto en la ventana activa», además hace `Ctrl+V` (o teclea) donde
   tengas el foco.
@@ -157,6 +154,8 @@ Teclado → Atajos).
 | `stt_backend` | `local` | `local` (faster-whisper) o `openrouter` (`/api/v1/audio/transcriptions`) |
 | `audio_source` | `""` | Micrófono de `pactl` (vacío = por defecto del sistema) |
 | `whisper_model` | `small` | `tiny`/`base`/`small`/`medium`/`large-v3-turbo` (caché en `~/.cache/dictado/models`) |
+| `whisper_cache_mode` | `keep` | RAM de Whisper local: `keep` (mantener), `idle` (liberar tras espera) o `unload` (liberar tras cada uso) |
+| `whisper_idle_minutes` | `5` | Minutos de inactividad antes de liberar Whisper cuando `whisper_cache_mode=idle` |
 | `language` | `es` | Idioma del dictado (independiente de `ui_language`) |
 | `openrouter_llm_model` | `deepseek/deepseek-v4.1-flash-1214` | Modelo de respuestas y pulido en OpenRouter |
 | `context_turns` | `3` | Pares Q&A anteriores enviados al LLM (`0` = sin memoria; número alto = toda la sesión) |
@@ -173,12 +172,19 @@ Teclado → Atajos).
 | `copy_transcript` | `false` | Con `copy_reply: true`, deja el transcrito en el portapapeles en vez de la respuesta |
 | `max_record_seconds` | `120` | Corte automático de grabación (mínimo 5 s) |
 | `action` | `answer` | Qué hacer al dictar: `answer` · `transcribe` · `homeassistant` |
+| `ha_enabled` | `false` | Habilita u oculta el modo `🏠 Casa` y la sección Home Assistant (se migra a `true` si ya tenías `ha_url`) |
 | `ha_url` | `""` | Base de tu Home Assistant, p. ej. `http://homeassistant.local:8123` |
 | `ha_language` | `es` | Idioma que se le pasa a Assist |
 | `ha_agent` | `""` | `agent_id` concreto (vacío = el agente por defecto de HA) |
 | `feedback_sound` | `true` | Pitido al empezar y al parar |
 | `feedback_notify` | `true` | Notificación de escritorio con el estado y el texto transcrito |
 | `feedback_notify_ms` | `1200` | Cuánto dura cada aviso |
+| `hud_enabled` | `true` | Muestra la pastilla flotante discreta con el estado |
+| `hud_position` | `bottom-center` | `bottom-center`, `top-center`, `top-right`, `bottom-right` o `custom` (al arrastrar) |
+| `hud_always_visible` | `false` | Mantiene una pastilla compacta en reposo para dictar con un clic sin robar foco |
+| `hud_x` / `hud_y` | `null` | Coordenadas personalizadas del HUD tras arrastrarlo |
+| `hud_anchor` / `hud_right_x` | `left` / `null` | Anclaje horizontal al borde derecho cuando se suelta el HUD en la mitad derecha |
+| `start_minimized` | `false` | Inicia la app oculta en la bandeja del sistema |
 | `auto_paste` | `false` | En modo dictado, inserta el texto en la ventana activa (`xdotool`) |
 | `insert_method` | `clipboard` | `clipboard` (`Ctrl+V`) o `type` (tecleado) |
 | `keep_history` | `true` | Guarda los dictados en `~/.local/share/dictado/historial.jsonl` (600) |
@@ -211,14 +217,16 @@ Teclado → Atajos).
 - Si existe `~/.hermes/.env`, se usan como respaldo las claves `OPENROUTER_API_KEY` y `HA_TOKEN` que
   contiene; la app no lee otras variables de ese fichero.
 - No abre ningún puerto de red: el atajo usa un socket Unix en `$XDG_RUNTIME_DIR` (permisos 600) con
-  recuperación automática si queda huérfano.
+  recuperación automática si queda huérfano, y la instancia única se garantiza mediante bloqueo de
+  archivo a nivel de kernel (`fcntl.flock`).
 
 ## Modos de prueba
 
 ```bash
 PY=~/proyectos/dictado-mint/.venv/bin/python
 APP=~/proyectos/dictado-mint/dictado.py
-$PY $APP --version                         # muestra la versión (DictaSTT 0.1.0)
+$PY $APP --version                         # muestra la versión (DictaSTT 0.2.0)
+$PY $APP --minimized                       # inicia oculta en la bandeja del sistema
 $PY $APP --toggle --mode transcribe        # graba/para forzando modo solo texto
 $PY $APP --toggle --mode answer            # graba/para forzando modo responder
 $PY $APP --cancel                          # cancela una grabación en curso
