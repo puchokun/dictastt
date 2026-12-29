@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Atajo global: avisa a Dictado de que empiece/termine de grabar (o lo arranca si no está).
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$DIR/.venv/bin/python" "$DIR/dictado.py" --toggle "$@"

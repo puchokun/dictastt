@@ -1,0 +1,250 @@
+# DictaSTT
+
+Aplicación de dictado por voz a texto y asistente de escritorio (actualmente en **Linux Mint**, con
+arquitectura modular preparada para futuro soporte multiplataforma).
+
+Hablas por el micro, se transcribe **en local** (faster-whisper) o en la nube (**OpenRouter**), y
+opcionalmente responde un LLM en streaming en una ventana GTK con contexto conversacional, fecha y
+hora local actual, búsqueda web (**OpenRouter** o **SearXNG** local) y lectura en voz alta (**TTS**).
+
+```
+Ctrl+Alt+D → graba (micro) → Ctrl+Alt+D → transcribe → texto o respuesta (y en voz si quieres)
+```
+
+> **Nota sobre compatibilidad**: el nombre visible de la app es **DictaSTT**, pero de momento se
+> mantienen los nombres de archivo/rutas internos (`dictado.py`, `dictado-toggle`, `~/.config/dictado`)
+> para no romper instalaciones ni atajos existentes.
+
+## Arquitectura del proyecto
+
+```
+dictado.py                  # Punto de entrada CLI y re-exportación compatible
+dictado-toggle              # Script lanzador para el atajo global
+dictado_app/
+  ├── __init__.py           # Versión de la aplicación (0.1.0)
+  ├── config.py             # Rutas, permisos 600/700, config.json y keys.env (multiplataforma)
+  ├── i18n.py               # Catálogos de idioma en JSON con fallback a 'es' (multiplataforma)
+  ├── history.py            # Diccionario de reemplazos e historial JSONL (multiplataforma)
+  ├── backends.py           # STT, LLM (OpenRouter + catálogos/voces), búsqueda web, HA y fecha/hora
+  ├── audio.py              # Grabación, selector de micro, Silero VAD, tonos y TTS en streaming
+  ├── desktop.py            # X11/xdotool, portapapeles, notificaciones, iconos, PTT y socket Unix
+  ├── settings_dialog.py    # Diálogo de Configuración organizado en 5 pestañas (Gtk.Notebook)
+  └── gui.py                # Ventana principal GTK3 y bandeja del sistema
+locales/
+  ├── es.json               # Interfaz en español
+  └── en.json               # Interfaz en inglés
+tests/
+  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (43 tests)
+```
+
+Para añadir un nuevo idioma a la interfaz, basta con copiar [locales/en.json](locales/en.json) como
+`locales/<code>.json`, traducir los valores manteniendo las mismas claves y aparecerá
+automáticamente en el selector **Idioma de la interfaz** (no requiere compilación).
+
+## Instalación (en Linux Mint)
+
+### Requisitos y compatibilidad
+
+- **Distribuciones**: Linux Mint, Ubuntu, Debian y derivadas (Python 3.10+, GTK3, PulseAudio o PipeWire). En Fedora o Arch funciona instalando los paquetes equivalentes con `dnf` / `pacman`.
+- **Hardware**: cualquier CPU (no requiere GPU). La primera transcripción local descarga el modelo Whisper (~140 MB el `base`, ~460 MB el `small`).
+- **X11 vs Wayland**: en **X11** funciona al 100 %. En **Wayland**, grabación, Whisper, LLM, TTS, búsqueda web y portapapeles (`wl-copy`) funcionan bien, pero el auto-pegado (`xdotool`) y Manos libres (`python-xlib`) requieren X11.
+- **Otros escritorios**: `instalar-dictado.sh` registra automáticamente los atajos en **Cinnamon**; en GNOME, KDE o XFCE añade manualmente el comando `dictado-toggle` en los ajustes de teclado.
+
+### Pasos
+
+1. Copia esta carpeta a `~/proyectos/dictado-mint` (o donde quieras).
+2. Dependencias del sistema (una vez):
+
+```bash
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-1 \
+    ffmpeg pulseaudio-utils espeak-ng python3-venv python3-xlib libnotify-bin xdotool
+```
+
+3. Instalador. Deja hecho todo: venv con faster-whisper, autoarranque, icono, entrada en el menú de
+   aplicaciones y los atajos globales en Cinnamon (con IDs `custom<N>` compatibles):
+
+```bash
+cd ~/proyectos/dictado-mint
+bash instalar-dictado.sh
+```
+
+| Atajo | Acción |
+| --- | --- |
+| `Ctrl+Alt+D` | Grabar / parar en el modo actual |
+| `Ctrl+Alt+S` | Grabar / parar en modo **Solo texto** (`transcribe`) |
+| `Ctrl+Alt+A` | Grabar / parar en modo **Responder** (`answer`) |
+| `Ctrl+Alt+U` | Deshacer el último texto insertado |
+| `Ctrl+Alt+R` | Repetir el último dictado |
+
+4. Pon tus claves: abre DictaSTT y pulsa **⚙ Configuración**, o edítalas a mano en
+   `~/.config/dictado/keys.env` (permisos 600; el instalador lo crea):
+
+```
+OPENROUTER_API_KEY=...
+# HA_TOKEN=...   solo si usas el modo Home Assistant
+```
+
+5. Comprueba y abre:
+
+```bash
+~/proyectos/dictado-mint/.venv/bin/python ~/proyectos/dictado-mint/dictado.py --selftest
+~/proyectos/dictado-mint/.venv/bin/python ~/proyectos/dictado-mint/dictado.py
+```
+
+Si Cinnamon no recarga los atajos en caliente: `Alt+F2` → `r` (o cierra y vuelve a abrir Ajustes →
+Teclado → Atajos).
+
+## Uso
+
+- **Indicador de motor STT siempre visible**: el subtítulo de la cabecera (y el tooltip de la bandeja)
+  muestra en todo momento qué motor y modelo están transcribiendo (`💻 STT local · small` o
+  `☁️ STT OpenRouter · …`), actualizándose al instante al guardar Configuración.
+- **Copiar texto desde la pantalla**:
+  - Botón compacto **`📋`** justo al lado de cada transcripción, texto pulido, respuesta de Home
+    Assistant y respuesta del LLM.
+  - Botón **`📄 Copiar`** en la cabecera para copiar la selección actual o toda la conversación.
+- **Cancelar grabación**: pulsa `Esc` con la ventana enfocada, usa **Cancelar grabación** en el menú
+  de la bandeja o ejecuta `dictado.py --cancel`.
+- **Lectura en voz alta (TTS) y parada manual**:
+  - Botón **`🔊`** activa/desactiva la voz (la primera vez elige `espeak-ng` local o `openrouter`).
+  - Con OpenRouter TTS, reproduce **MP3 en streaming** vía `ffplay` o `ffmpeg | paplay` (con
+    fallback automático a `wav` si el modelo no soporta `mp3` y selector automático de voces).
+  - Para cortar la voz en cualquier momento: botón **`🔇`** en cabecera, `Esc` (sin grabación activa),
+    desactivar **`🔊`**, menú de bandeja → **Parar voz**, o `dictado.py --stop-tts`.
+- **Búsqueda web (botón `🌐`)**:
+  - En modo **Responder**, el botón `🌐` de la cabecera añade resultados web actualizados (junto con
+    la fecha, día y hora local actual inyectados automáticamente en cada pregunta de conversación).
+  - Dos motores configurables en **⚙ → Modelos y claves → Búsqueda web**:
+    - **OpenRouter**: usa el plugin nativo `"plugins": [{"id": "web"}]` sin infraestructura extra.
+    - **SearXNG**: consulta tu instancia local con `format=json` (coste 0 €) e incluye botón
+      **Probar SearXNG**.
+- **Tres modos** con botones en la ventana principal (💬 Responder · ✍️ Solo texto · 🏠 Casa), en el
+  submenú «Al dictar» de la bandeja o mediante atajo directo (`Ctrl+Alt+S` / `Ctrl+Alt+A`):
+  - `answer` — responde el LLM (OpenRouter) enviando hasta `context_turns` turnos previos (por
+    defecto 3; `0` sin memoria; un número alto envía toda la sesión actual).
+  - `transcribe` — solo transcribe y copia el texto (no gasta tokens ni necesita clave con STT local).
+  - `homeassistant` — manda la frase a **Home Assistant (Assist)** y te enseña su respuesta.
+- **Botón ⚙ Configuración** organizado en **5 pestañas** (`Gtk.Notebook`):
+  - **General**: acción al dictar, **idioma de la interfaz** (`auto`, `es`, `en`, con cambio en vivo),
+    idioma del dictado (independiente de la UI), pulido de texto, historial local y guardar último audio.
+  - **Voz y micro**: selector de **micrófono** (`pactl`), **duración máxima** (`max_record_seconds`),
+    backend STT, modelo local Whisper, modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter
+    (editable), desplegable dinámico **Voz TTS (OpenRouter)**, **Silero VAD** y **Manos libres (PTT)**.
+  - **Modelos y claves**: selector editable del modelo LLM de OpenRouter con botón
+    **Actualizar modelos** (descarga y cachea los catálogos LLM, STT y TTS + voces durante 24 h),
+    **prompt del sistema**, **contexto (turnos anteriores)**, clave de OpenRouter (con botón
+    mostrar/ocultar), prueba de clave y sección **Búsqueda web**.
+  - **Home Assistant**: URL, token de larga duración, selector de agente, **Buscar agentes** y
+    **Probar frase en HA** (con salida visible en la misma pestaña).
+  - **Escritorio**: pitidos, notificaciones, auto-pegado, método de inserción (`clipboard`/`type`) y
+    acceso al **Diccionario…**.
+- **Modo diccionario** (`transcribe`): al parar, el texto queda en el portapapeles. Si tienes
+  `xdotool` y activas «Pegar el texto en la ventana activa», además hace `Ctrl+V` (o teclea) donde
+  tengas el foco.
+- **Diccionario propio** (⚙ → Escritorio → «Diccionario…»): reglas `como se oye = como se escribe`,
+  aplicadas sin gastar tokens. Soporta símbolos (`c++`, `.net`) y reemplazos con barras invertidas.
+- **Historial** (botón 🕘): últimos dictados con fecha y modo; recorte atómico con permisos 600.
+- **Corte automático (Silero VAD)** y **Manos libres (PTT)**: en **⚙ → Voz y micro**.
+- **Avisos e icono de bandeja**: pitido breve, notificaciones `--transient` e icono por estado
+  (azul reposo · rojo grabando · ámbar transcribiendo · verde listo).
+- **Cerrar la ventana** pide confirmación; **minimizar la manda a la bandeja**. Instancia única.
+
+## Configuración (`~/.config/dictado/config.json`)
+
+| Clave | Por defecto | Para qué |
+| --- | --- | --- |
+| `ui_language` | `auto` | Idioma de la interfaz: `auto` (sistema), `es`, `en` (o cualquier JSON en `locales/`) |
+| `stt_backend` | `local` | `local` (faster-whisper) o `openrouter` (`/api/v1/audio/transcriptions`) |
+| `audio_source` | `""` | Micrófono de `pactl` (vacío = por defecto del sistema) |
+| `whisper_model` | `small` | `tiny`/`base`/`small`/`medium`/`large-v3-turbo` (caché en `~/.cache/dictado/models`) |
+| `language` | `es` | Idioma del dictado (independiente de `ui_language`) |
+| `openrouter_llm_model` | `deepseek/deepseek-v4.1-flash-1214` | Modelo de respuestas y pulido en OpenRouter |
+| `context_turns` | `3` | Pares Q&A anteriores enviados al LLM (`0` = sin memoria; número alto = toda la sesión) |
+| `openrouter_stt_model` | `openai/whisper-large-v3-turbo` | Modelo STT si `stt_backend=openrouter` |
+| `system_prompt` | *(texto ya transcrito)* | Prompt del sistema enviado al modelo en modo respuesta |
+| `web_search` | `false` | Estado del botón `🌐` de búsqueda web |
+| `web_search_backend` | `openrouter` | `openrouter` (plugin web) o `searxng` (instancia local JSON) |
+| `searxng_url` | `""` | URL de SearXNG, p. ej. `http://searxng.local:8080` |
+| `web_search_results` | `5` | Máximo de resultados web enviados al modelo |
+| `tts_backend` | `off` | `off`/`piper`/`espeak`/`openrouter` |
+| `openrouter_tts_model` | `google/gemini-2.5-flash-tts` | Modelo TTS si `tts_backend=openrouter` |
+| `tts_voice_openrouter` | `Kore` | Voz TTS de OpenRouter (actualizable desde desplegable según el modelo) |
+| `copy_reply` | `true` | Interruptor general de copia automática (botón 📋) |
+| `copy_transcript` | `false` | Con `copy_reply: true`, deja el transcrito en el portapapeles en vez de la respuesta |
+| `max_record_seconds` | `120` | Corte automático de grabación (mínimo 5 s) |
+| `action` | `answer` | Qué hacer al dictar: `answer` · `transcribe` · `homeassistant` |
+| `ha_url` | `""` | Base de tu Home Assistant, p. ej. `http://homeassistant.local:8123` |
+| `ha_language` | `es` | Idioma que se le pasa a Assist |
+| `ha_agent` | `""` | `agent_id` concreto (vacío = el agente por defecto de HA) |
+| `feedback_sound` | `true` | Pitido al empezar y al parar |
+| `feedback_notify` | `true` | Notificación de escritorio con el estado y el texto transcrito |
+| `feedback_notify_ms` | `1200` | Cuánto dura cada aviso |
+| `auto_paste` | `false` | En modo dictado, inserta el texto en la ventana activa (`xdotool`) |
+| `insert_method` | `clipboard` | `clipboard` (`Ctrl+V`) o `type` (tecleado) |
+| `keep_history` | `true` | Guarda los dictados en `~/.local/share/dictado/historial.jsonl` (600) |
+| `history_limit` | `500` | Cuántos dictados se conservan |
+| `replacements` | `[]` | Diccionario propio: `[["como se oye", "como se escribe"], …]` |
+| `ptt_enabled` | `false` | Manos libres: graba mientras mantienes una tecla |
+| `ptt_key` | `Scroll_Lock` | `XF86Calculator`, `Scroll_Lock` o `Control_R` |
+| `vad_stop` | `false` | Cortar sola al dejar de hablar (Silero VAD) |
+| `vad_threshold` | `0.5` | Probabilidad de voz a partir de la cual se considera que hablas |
+| `vad_silence_s` | `1.0` | Segundos de silencio que cierran la grabación |
+| `vad_initial_wait_s` | `10.0` | Si no hablas en ese tiempo, se descarta la grabación |
+| `polish` | `false` | Pasa la transcripción por el modelo para corregir puntuación, acentos y erratas |
+| `keep_recording` | `false` | Guardar el WAV de la última captura válida |
+
+## Notas verificadas
+
+- **Atajos de Cinnamon (`KeybindingTable.py`)**: Cinnamon exige que las entradas en
+  `org.cinnamon.desktop.keybindings custom-list` tengan formato `custom<N>` (no nombres arbitrarios
+  como `dictado`). `instalar-dictado.sh` migra cualquier entrada antigua `dictado*` y escribe
+  comandos escapados como GVariant para no romper el diálogo de configuración de teclado.
+- `av>=17` rompe faster-whisper 1.2.1 (`metadata_errors`): están fijados `faster-whisper==1.2.1` y
+  `av<17` en `requirements.txt`. `python-xlib` se declara para el modo pulsar-y-mantener.
+- `--selftest` comprueba por separado las claves de respuestas, STT, TTS y Home Assistant.
+- El STT local es privado (el audio no sale de la máquina). Con `stt_backend: openrouter`, **también
+  se envía el audio a OpenRouter**.
+- Los directorios de config, estado y caché se fuerzan a `700`, y config, claves, historial, caché de
+  modelos, WAV de captura y WAV temporales de TTS a `600`.
+- Para evitar pegarse texto a sí misma, la app comprueba el PID de la ventana activa (con fallback al
+  título solo si `xdotool` no devuelve PID).
+- Si existe `~/.hermes/.env`, se usan como respaldo las claves `OPENROUTER_API_KEY` y `HA_TOKEN` que
+  contiene; la app no lee otras variables de ese fichero.
+- No abre ningún puerto de red: el atajo usa un socket Unix en `$XDG_RUNTIME_DIR` (permisos 600) con
+  recuperación automática si queda huérfano.
+
+## Modos de prueba
+
+```bash
+PY=~/proyectos/dictado-mint/.venv/bin/python
+APP=~/proyectos/dictado-mint/dictado.py
+$PY $APP --version                         # muestra la versión (DictaSTT 0.1.0)
+$PY $APP --toggle --mode transcribe        # graba/para forzando modo solo texto
+$PY $APP --toggle --mode answer            # graba/para forzando modo responder
+$PY $APP --cancel                          # cancela una grabación en curso
+$PY $APP --stop-tts                        # detiene la lectura en voz alta en curso
+$PY $APP --file audio.wav                  # solo transcribir (local)
+$PY $APP --file audio.wav --stt openrouter # transcribir con OpenRouter (muestra el coste)
+$PY $APP --file audio.wav --respond        # transcribir + pedir respuesta
+$PY $APP --file audio.wav --polish         # transcribir + corregir con el modelo
+$PY $APP --file audio.wav --mem            # transcribir desde memoria (sin WAV temporal)
+$PY $APP --ha "enciende la luz del salon"  # mandar la frase a Home Assistant
+$PY $APP --undo                            # deshacer el último texto insertado
+$PY $APP --repeat                          # repetir el último dictado
+$PY $APP --ask "hola"                      # pregunta de texto
+$PY $APP --ptt-test 15                     # probar la tecla de manos libres
+$PY $APP --vad-monitor 10                  # calibrar el umbral de Silero VAD con el micro
+$PY $APP --selftest
+```
+
+## Tests de regresión
+
+No usan micrófono, claves ni red:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+## Licencia
+
+Distribuido bajo licencia **MIT**. Consulta [LICENSE](LICENSE) para más detalles.

@@ -1,0 +1,5 @@
+faster-whisper==1.2.1
+# av 17+ rompe faster-whisper 1.2.1 (open() got an unexpected keyword argument 'metadata_errors')
+av<17
+# Lectura del estado de la tecla para el modo pulsar-y-mantener (X11).
+python-xlib>=0.33
