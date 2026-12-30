@@ -22,6 +22,7 @@ from .audio import (
     stop_speaking,
 )
 from .backends import ask_llm, ha_say, polish_text, transcribe, unload_whisper_models
+from .chat_view import ChatFeed
 from .desktop import (
     PTT_KEYS,
     _read_socket_command,
@@ -43,11 +44,7 @@ _MAIN_CSS = b"""
 .dictastt-chat-card {
     background-color: @theme_base_color;
     border: 1px solid alpha(@theme_fg_color, 0.14);
-    border-radius: 10px;
-}
-.dictastt-chat-view,
-.dictastt-chat-view text {
-    background-color: transparent;
+    border-radius: 12px;
 }
 .dictastt-chip {
     border-radius: 999px;
@@ -100,6 +97,55 @@ def _ensure_main_css(Gtk, widget):
         pass
 
 
+class DoubleClickTracker:
+    """Distingue clic simple y doble clic mediante una ventana temporal (segundos)."""
+
+    def __init__(self, threshold_s=0.38):
+        self.threshold_s = max(0.15, float(threshold_s))
+        self._last_click = None
+
+    def register_click(self, now):
+        if self._last_click is not None and (now - self._last_click) <= self.threshold_s:
+            self._last_click = None
+            return True
+        self._last_click = now
+        return False
+
+    def clear(self):
+        self._last_click = None
+
+
+def resolve_close_behavior(action, *, has_indicator, is_recording):
+    """Resuelve qué hacer al pulsar X: 'hide', 'ask' o 'quit'."""
+    if action == "tray" and has_indicator:
+        return "hide"
+    if action == "quit" and not is_recording:
+        return "quit"
+    return "ask"
+
+
+def should_hide_on_window_state(
+    changed_mask,
+    new_state,
+    iconified_flag,
+    withdrawn_flag,
+    *,
+    has_indicator,
+    visible,
+    quitting,
+    now,
+    ignore_until,
+):
+    """True solo al pasar activamente a ICONIFIED (evita re-ocultar al restaurar)."""
+    if quitting or not has_indicator or not visible:
+        return False
+    if now < ignore_until:
+        return False
+    if new_state & withdrawn_flag:
+        return False
+    return bool((changed_mask & iconified_flag) and (new_state & iconified_flag))
+
+
 def format_stt_indicator(cfg):
     """Texto breve indicando qué motor y modelo se encargan del STT."""
     if cfg.get("stt_backend", "local") == "openrouter":
@@ -145,6 +191,15 @@ def run_gui(cfg, keys):
             self._open_dialogs = []
             self._settings_dialog = None
             self._quitting = False
+            self._ignore_iconify_until = 0.0
+            self._hide_tray_idle_id = 0
+            self._foreground_timer_id = 0
+            self._stream_entries = {}
+            self._tray_backend = None
+            self._tray_menu = None
+            self._tray_click_tracker = DoubleClickTracker(0.38)
+            self._tray_click_timer = 0
+            self._tray_pending_popup = None
             self._last = {"texto": "", "chars": 0}   # último texto insertado, para deshacer/repetir
 
             self.win = Gtk.Window(title=i18n.t("app.title"))
@@ -206,26 +261,8 @@ def run_gui(cfg, keys):
             chat_card.get_style_context().add_class("dictastt-chat-card")
             chat_card.set_vexpand(True)
 
-            sw = Gtk.ScrolledWindow()
-            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            sw.set_vexpand(True)
-            self.view = Gtk.TextView()
-            self.view.get_style_context().add_class("dictastt-chat-view")
-            self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-            self.view.set_editable(False)
-            self.view.set_cursor_visible(False)
-            self.view.set_left_margin(12)
-            self.view.set_right_margin(12)
-            self.view.set_top_margin(10)
-            self.view.set_bottom_margin(10)
-            self.view.set_pixels_above_lines(2)
-            self.view.set_pixels_below_lines(4)
-            self.buf = self.view.get_buffer()
-            self.buf.create_tag("you", weight=Pango.Weight.BOLD)
-            self.buf.create_tag("bot")
-            self.buf.create_tag("sys", style=Pango.Style.ITALIC, scale=0.92, foreground="#888")
-            sw.add(self.view)
-            chat_card.pack_start(sw, True, True, 0)
+            self.chat = ChatFeed(Gtk, GLib, Pango, on_copy=self._copy_entry)
+            chat_card.pack_start(self.chat.widget, True, True, 0)
             box.pack_start(chat_card, True, True, 0)
 
             # ---- selector segmentado de modo
@@ -322,29 +359,40 @@ def run_gui(cfg, keys):
             self.header.show_all()
             if self.cfg.get("start_minimized", False):
                 if self.indicator is not None:
-                    self.status.set_text("En la bandeja · Ctrl+Alt+D para dictar")
+                    self.status.set_text(i18n.t("status.in_tray"))
                 else:
                     self.win.show_all()
                     self.win.iconify()
             else:
                 self.win.show_all()
+                self.btn_mic.grab_focus()
             self.hud.apply_config(preview=False)
             self.win.connect("window-state-event", self.on_window_state)
             self.win.connect("key-press-event", self.on_key)
             self._start_socket()
             self._start_ptt()
-            modos = {
-                "answer": f"responde (OpenRouter · {config.model_for(cfg)})",
-                "transcribe": "solo transcribe (copia el texto)",
-                "homeassistant": f"manda a Home Assistant ({cfg.get('ha_url') or 'sin URL'})",
-            }
-            self._append(f"DictaSTT v{__version__} · Modo: {modos.get(config.mode(cfg), config.mode(cfg))} · STT: {cfg['stt_backend']} "
-                         f"({cfg['whisper_model'] if cfg['stt_backend']=='local' else cfg['openrouter_stt_model']})"
-                         + (" · pulido activado" if cfg.get("polish") else "") + "\n", "sys")
-            self._append("Pulsa Hablar o el atajo. La primera vez el modelo local puede tardar en descargarse.\n\n", "sys")
+            self._append_welcome()
             if config.missing_secrets(cfg, self.keys):
                 self._warn_missing_key()
                 GLib.timeout_add(500, self._first_run_prompt)
+
+        def _append_welcome(self):
+            modos = {
+                "answer": f"responde (OpenRouter · {config.model_for(self.cfg)})",
+                "transcribe": "solo transcribe (copia el texto)",
+                "homeassistant": f"manda a Home Assistant ({self.cfg.get('ha_url') or 'sin URL'})",
+            }
+            stt_model = (
+                self.cfg["whisper_model"]
+                if self.cfg["stt_backend"] == "local"
+                else self.cfg["openrouter_stt_model"]
+            )
+            summary = (
+                f"DictaSTT v{__version__} · Modo: {modos.get(config.mode(self.cfg), config.mode(self.cfg))} · "
+                f"STT: {self.cfg['stt_backend']} ({stt_model})"
+                + (" · pulido activado" if self.cfg.get("polish") else "")
+            )
+            self.chat.add_welcome(summary, i18n.t("chat.welcome_hint"))
 
         # ---- primer arranque sin claves
         def _warn_missing_key(self):
@@ -356,53 +404,69 @@ def run_gui(cfg, keys):
                 detalle = "el modo Casa necesita la URL y el token de Home Assistant"
             else:
                 detalle = "la transcripción local no necesita clave"
-            self._append(f"⚠ Falta: {faltan}.\n"
-                         f"   El modo actual no funcionará completamente hasta configurarlo en ⚙ "
-                         f"(arriba a la derecha); {detalle}.\n\n", "sys")
+            self._append_notice(
+                f"⚠ Falta: {faltan}. El modo actual no funcionará completamente hasta "
+                f"configurarlo en ⚙ (arriba a la derecha); {detalle}.",
+                level="warn",
+            )
 
         def _first_run_prompt(self):
             if config.missing_secrets(self.cfg, self.keys) and self.win.get_visible():
                 self.on_settings()
             return False
 
-        # ---- texto en pantalla
-        def _append(self, text, tag=None):
-            end = self.buf.get_end_iter()
-            if tag:
-                self.buf.insert_with_tags_by_name(end, text, tag)
-            else:
-                self.buf.insert(end, text)
-            self.view.scroll_mark_onscreen(self.buf.get_insert())
+        # ---- mensajes en pantalla
+        def _append_notice(self, text, level="sys"):
+            self.chat.add_notice(text, level=level)
+            return False
 
-        def _append_idle(self, text, tag=None):
-            GLib.idle_add(self._append, text, tag)
+        def _append_notice_idle(self, text, level="sys"):
+            GLib.idle_add(self._append_notice, text, level)
+
+        def _append_user_message(self, text):
+            self.chat.add_message("user", i18n.t("chat.role.user"), text, copy_text=text)
+            return False
+
+        def _append_polished_message(self, text, original=None):
+            meta = i18n.t("chat.original_meta", text=original) if original else ""
+            self.chat.add_message(
+                "polish", i18n.t("chat.role.polish"), text, copy_text=text, meta=meta
+            )
+            return False
+
+        def _begin_assistant_stream(self, stream_id):
+            entry = self.chat.begin_stream(i18n.t("chat.role.assistant"))
+            self._stream_entries[stream_id] = entry
+            return False
+
+        def _append_assistant_delta(self, stream_id, piece):
+            entry = self._stream_entries.get(stream_id)
+            if entry is not None:
+                self.chat.append_stream_delta(entry, piece)
+            return False
+
+        def _finish_assistant_stream(self, stream_id, answer, meta=""):
+            entry = self._stream_entries.pop(stream_id, None)
+            if entry is not None:
+                self.chat.finish_stream(entry, answer, meta=meta)
+            else:
+                self.chat.add_message(
+                    "assistant", i18n.t("chat.role.assistant"), answer,
+                    copy_text=answer, meta=meta,
+                )
+            return False
+
+        def _fail_assistant_stream(self, stream_id):
+            entry = self._stream_entries.pop(stream_id, None)
+            if entry is not None and not (entry.get("text") or "").strip():
+                self.chat.remove_entry(entry)
+            return False
 
         def _copy_entry(self, texto):
             if copy_to_clipboard(texto):
                 self.status.set_text(i18n.t("status.entry_copied"))
-            else:
-                self.status.set_text(i18n.t("status.copy_failed"))
-            return False
-
-        def _append_copy_button(self, copy_text):
-            if not (copy_text or "").strip():
-                return False
-            self.buf.insert(self.buf.get_end_iter(), " ")
-            anchor = self.buf.create_child_anchor(self.buf.get_end_iter())
-            btn = Gtk.Button(label="📋")
-            btn.set_relief(Gtk.ReliefStyle.NONE)
-            btn.set_can_focus(False)
-            btn.set_tooltip_text(i18n.t("tooltip.copy_entry"))
-            btn.connect("clicked", lambda _b, t=copy_text: self._copy_entry(t))
-            btn.show()
-            self.view.add_child_at_anchor(btn, anchor)
-            return False
-
-        def _append_copyable(self, display_text, copy_text, tag=None, trailing="\n"):
-            self._append(display_text, tag)
-            self._append_copy_button(copy_text)
-            if trailing:
-                self._append(trailing)
+                return True
+            self.status.set_text(i18n.t("status.copy_failed"))
             return False
 
         def _set_status(self, text):
@@ -469,7 +533,10 @@ def run_gui(cfg, keys):
                 item.set_label(self.MODOS[clave])
             for key, item in getattr(self, "_tray_items", {}).items():
                 item.set_label(i18n.t(key))
+            for hud_key, item in getattr(self, "_tray_hud_items", {}).items():
+                item.set_label(i18n.t(f"hud.mode.{hud_key}"))
             self._set_mic_button(self.rec is not None)
+            self.chat.apply_i18n()
             self.hud.apply_i18n()
             return False
 
@@ -487,7 +554,7 @@ def run_gui(cfg, keys):
             if avisar:
                 self.status.set_text(f"Al dictar: {self.MODOS[clave]}")
                 if clave == "homeassistant" and config.missing_secrets(self.cfg, self.keys):
-                    self._append("⚠ Para el modo Casa falta configurar Home Assistant en ⚙.\n", "sys")
+                    self._append_notice("⚠ Para el modo Casa falta configurar Home Assistant en ⚙.", level="warn")
             return False
 
         def _sync_modo(self):
@@ -698,6 +765,8 @@ def run_gui(cfg, keys):
             try:
                 if ruta is not None and hasattr(self.indicator, "set_icon_full"):
                     self.indicator.set_icon_full(str(ruta), f"{i18n.t('app.title')} · {estado}")
+                elif ruta is not None and hasattr(self.indicator, "set_icon_name"):
+                    self.indicator.set_icon_name(str(ruta))
                 elif ruta is not None and hasattr(self.indicator, "set_from_file"):
                     self.indicator.set_from_file(str(ruta))
                 self.indicator.set_tooltip_text(
@@ -725,31 +794,62 @@ def run_gui(cfg, keys):
 
         # ---- tray
         def _sync_hud_tray(self):
-            item = getattr(self, "_tray_hud_item", None)
-            if item is None:
+            items = getattr(self, "_tray_hud_items", None)
+            if not items:
                 return False
+            actual = config.hud_mode(self.cfg)
             self._updating_hud_tray = True
             try:
-                item.set_active(bool(self.cfg.get("hud_enabled", True)))
+                for clave, item in items.items():
+                    item.set_active(clave == actual)
             finally:
                 self._updating_hud_tray = False
             return False
 
-        def set_hud_visible(self, visible):
-            visible = bool(visible)
-            self.cfg["hud_enabled"] = visible
+        def set_hud_mode(self, mode_value, preview=False):
+            m = config.set_hud_mode(self.cfg, mode_value)
             config.save_config(self.cfg)
             self._sync_hud_tray()
-            if visible:
-                self.hud.apply_config(preview=not self.cfg.get("hud_always_visible", False))
-            else:
+            if m == "never":
                 self.hud.hide(force=True)
+            elif m == "always":
+                self.hud.apply_config(preview=False)
+            else:
+                if self.hud.state == "idle":
+                    self.hud.hide(force=True)
+                self.hud.apply_config(preview=preview)
+            self.status.set_text(
+                i18n.t("status.hud_mode_changed", mode=i18n.t(f"hud.mode.{m}"))
+            )
             return False
 
-        def _on_tray_hud_toggled(self, item):
-            if getattr(self, "_updating_hud_tray", False):
-                return
-            self.set_hud_visible(item.get_active())
+        def set_hud_visible(self, visible):
+            return self.set_hud_mode("active" if visible else "never")
+
+        def _build_hud_mode_menu(self):
+            menu = Gtk.Menu()
+            self._tray_hud_items = {}
+            actual = config.hud_mode(self.cfg)
+            grupo = None
+            for clave in ("active", "always", "never"):
+                item = Gtk.RadioMenuItem(label=i18n.t(f"hud.mode.{clave}"))
+                if grupo is None:
+                    grupo = item
+                else:
+                    item.join_group(grupo)
+                item.set_active(actual == clave)
+                item.connect(
+                    "toggled",
+                    lambda it, c=clave: (
+                        self.set_hud_mode(c)
+                        if it.get_active() and not getattr(self, "_updating_hud_tray", False)
+                        else None
+                    ),
+                )
+                menu.append(item)
+                self._tray_hud_items[clave] = item
+            menu.show_all()
+            return menu
 
         def _show_hud_menu(self, event):
             menu = Gtk.Menu()
@@ -771,9 +871,21 @@ def run_gui(cfg, keys):
             open_item = Gtk.MenuItem(label=i18n.t("hud.menu.open"))
             open_item.connect("activate", lambda *_: self.show())
             menu.append(open_item)
-            hide_item = Gtk.MenuItem(label=i18n.t("hud.menu.hide"))
-            hide_item.connect("activate", lambda *_: self.set_hud_visible(False))
-            menu.append(hide_item)
+            menu.append(Gtk.SeparatorMenuItem())
+            hud_actual = config.hud_mode(self.cfg)
+            hud_grupo = None
+            for clave in ("always", "active", "never"):
+                item = Gtk.RadioMenuItem(label=i18n.t(f"hud.mode.{clave}"))
+                if hud_grupo is None:
+                    hud_grupo = item
+                else:
+                    item.join_group(hud_grupo)
+                item.set_active(hud_actual == clave)
+                item.connect(
+                    "toggled",
+                    lambda it, c=clave: self.set_hud_mode(c) if it.get_active() else None,
+                )
+                menu.append(item)
             menu.show_all()
             self._hud_menu = menu
             try:
@@ -794,12 +906,10 @@ def run_gui(cfg, keys):
                 item.connect("activate", handler)
                 menu.append(item)
                 self._tray_items[key] = item
-            hud_item = Gtk.CheckMenuItem(label=i18n.t("tray.show_hud"))
-            hud_item.set_active(bool(self.cfg.get("hud_enabled", True)))
-            hud_item.connect("toggled", self._on_tray_hud_toggled)
-            menu.append(hud_item)
-            self._tray_hud_item = hud_item
-            self._tray_items["tray.show_hud"] = hud_item
+            hud_sub = Gtk.MenuItem(label=i18n.t("tray.hud"))
+            hud_sub.set_submenu(self._build_hud_mode_menu())
+            menu.append(hud_sub)
+            self._tray_items["tray.hud"] = hud_sub
             sub = Gtk.MenuItem(label=i18n.t("tray.on_dictate"))
             sub.set_submenu(self._build_modo_menu())
             menu.append(sub)
@@ -812,10 +922,181 @@ def run_gui(cfg, keys):
             menu.show_all()
             return menu
 
+        def _cancel_tray_click_timer(self):
+            if self._tray_click_timer:
+                try:
+                    GLib.source_remove(self._tray_click_timer)
+                except Exception:
+                    pass
+                self._tray_click_timer = 0
+            self._tray_pending_popup = None
+            self._tray_click_tracker.clear()
+
+        def _double_click_ms(self):
+            ms = 380
+            try:
+                settings = Gtk.Settings.get_default()
+                if settings is not None:
+                    val = int(settings.get_property("gtk-double-click-time") or 380)
+                    ms = max(220, min(450, val))
+            except Exception:
+                ms = 380
+            self._tray_click_tracker.threshold_s = ms / 1000.0
+            return ms
+
+        def _run_tray_double_click_action(self):
+            action = config.tray_double_click_action(self.cfg)
+            if action == "show":
+                self.show()
+            elif action == "toggle":
+                self.toggle()
+            elif action == "cycle_hud":
+                next_mode = config.next_hud_mode(config.hud_mode(self.cfg))
+                self.set_hud_mode(next_mode, preview=False)
+                if next_mode == "active":
+                    self.hud.show_state(
+                        "done", i18n.t("tray.hud"), i18n.t("hud.mode.active"), auto_hide_ms=1500
+                    )
+
+        def _sync_tray_click_mode(self):
+            self._cancel_tray_click_timer()
+            if self.indicator is None:
+                return False
+            action = config.tray_double_click_action(self.cfg)
+            if self._tray_backend == "xapp":
+                try:
+                    if action == "none":
+                        self.indicator.set_primary_menu(self._tray_menu)
+                    else:
+                        self.indicator.set_primary_menu(None)
+                except Exception:
+                    pass
+            elif self._tray_backend == "appindicator" and hasattr(
+                self.indicator, "set_secondary_activate_target"
+            ):
+                try:
+                    target = None
+                    if action == "show":
+                        target = getattr(self, "_tray_items", {}).get("tray.show")
+                    elif action == "toggle":
+                        target = getattr(self, "_tray_items", {}).get("tray.toggle")
+                    self.indicator.set_secondary_activate_target(target)
+                except Exception:
+                    pass
+            return False
+
+        def _on_xapp_single_click_timeout(self):
+            self._tray_click_timer = 0
+            pending = self._tray_pending_popup
+            self._tray_pending_popup = None
+            self._tray_click_tracker.clear()
+            if (not self._quitting and pending is not None
+                    and self.indicator is not None and self._tray_menu is not None):
+                x, y, button, panel_position = pending
+                try:
+                    self.indicator.popup_menu(self._tray_menu, x, y, button, 0, panel_position)
+                except Exception:
+                    pass
+            return False
+
+        def _on_xapp_button_release(self, _icon, x, y, button, _event_time, panel_position):
+            if button == 3:
+                self._cancel_tray_click_timer()
+                return
+            if button == 2:
+                self._cancel_tray_click_timer()
+                if config.tray_double_click_action(self.cfg) != "none":
+                    self._run_tray_double_click_action()
+                return
+            if button != 1:
+                return
+            if config.tray_double_click_action(self.cfg) == "none":
+                return
+            if self._tray_menu is not None and self._tray_menu.get_visible():
+                try:
+                    self._tray_menu.popdown()
+                except Exception:
+                    pass
+                self._cancel_tray_click_timer()
+                return
+            ms = self._double_click_ms()
+            if self._tray_click_tracker.register_click(time.monotonic()):
+                if self._tray_click_timer:
+                    try:
+                        GLib.source_remove(self._tray_click_timer)
+                    except Exception:
+                        pass
+                    self._tray_click_timer = 0
+                self._tray_pending_popup = None
+                self._run_tray_double_click_action()
+            else:
+                self._tray_pending_popup = (x, y, button, panel_position)
+                if self._tray_click_timer:
+                    try:
+                        GLib.source_remove(self._tray_click_timer)
+                    except Exception:
+                        pass
+                self._tray_click_timer = GLib.timeout_add(ms, self._on_xapp_single_click_timeout)
+
+        def _on_status_icon_single_click_timeout(self):
+            self._tray_click_timer = 0
+            self._tray_click_tracker.clear()
+            if not self._quitting and self.indicator is not None:
+                self._tray_popup(self.indicator, 1, 0)
+            return False
+
+        def _on_status_icon_activate(self, _icon):
+            if config.tray_double_click_action(self.cfg) == "none":
+                self._tray_popup(self.indicator, 1, 0)
+                return
+            ms = self._double_click_ms()
+            if self._tray_click_tracker.register_click(time.monotonic()):
+                if self._tray_click_timer:
+                    try:
+                        GLib.source_remove(self._tray_click_timer)
+                    except Exception:
+                        pass
+                    self._tray_click_timer = 0
+                self._run_tray_double_click_action()
+            else:
+                if self._tray_click_timer:
+                    try:
+                        GLib.source_remove(self._tray_click_timer)
+                    except Exception:
+                        pass
+                self._tray_click_timer = GLib.timeout_add(
+                    ms, self._on_status_icon_single_click_timeout
+                )
+
         def _setup_tray(self):
             self.indicator = None
             self._app_indicator_cls = None
+            self._tray_backend = None
+            self._tray_menu = None
+
+            # 1. XApp.StatusIcon nativo (Cinnamon/MATE/Xfce): soporta clic simple, doble y central
+            try:
+                gi.require_version("XApp", "1.0")
+                from gi.repository import XApp
+                if XApp.StatusIcon.any_monitors():
+                    ind = XApp.StatusIcon()
+                    ind.set_name("dictado")
+                    self._tray_menu = self._build_tray_menu()
+                    ind.set_secondary_menu(self._tray_menu)
+                    ind.connect("button-release-event", self._on_xapp_button_release)
+                    ind.set_visible(True)
+                    self.indicator = ind
+                    self._tray_backend = "xapp"
+                    self._sync_tray_click_mode()
+                    self._set_icon("normal")
+                    return
+            except Exception as e:
+                print(f"[dictado] XApp.StatusIcon no disponible ({e}); usando AppIndicator3",
+                      file=sys.stderr)
+
+            # 2. AyatanaAppIndicator3 (fallback con menú y clic central)
             ind = None
+            AppIndicator3 = None
             try:
                 gi.require_version("AyatanaAppIndicator3", "0.1")
                 from gi.repository import AyatanaAppIndicator3 as AppIndicator3
@@ -824,26 +1105,32 @@ def run_gui(cfg, keys):
                     AppIndicator3.IndicatorCategory.APPLICATION_STATUS)
                 if hasattr(ind, "set_title"):
                     ind.set_title("DictaSTT")
-                ind.set_menu(self._build_tray_menu())
+                self._tray_menu = self._build_tray_menu()
+                ind.set_menu(self._tray_menu)
                 ind.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
                 self.indicator = ind
                 self._app_indicator_cls = AppIndicator3
+                self._tray_backend = "appindicator"
+                self._sync_tray_click_mode()
                 self._set_icon("normal")  # también con AppIndicator, no solo StatusIcon
                 return
             except Exception as e:
-                if ind is not None:
+                if ind is not None and AppIndicator3 is not None:
                     try:
                         ind.set_status(AppIndicator3.IndicatorStatus.PASSIVE)
                     except Exception:
                         pass
                 print(f"[dictado] AppIndicator3 no disponible ({e}); usando StatusIcon",
                       file=sys.stderr)
+
+            # 3. Gtk.StatusIcon clásico
             try:
                 self.indicator = Gtk.StatusIcon.new_from_icon_name("audio-input-microphone")
                 self.indicator.set_tooltip_text(i18n.t("app.title"))
-                self.indicator.connect("activate", lambda *_: self.toggle())
+                self.indicator.connect("activate", self._on_status_icon_activate)
                 self.indicator.connect("popup-menu", self._tray_popup)
                 self.indicator.set_visible(True)
+                self._tray_backend = "statusicon"
             except Exception:
                 self.indicator = None
             self._set_icon("normal")     # arranca en azul y deja el icono en caché
@@ -854,8 +1141,9 @@ def run_gui(cfg, keys):
             menu.popup(None, None, icon.position_menu, icon, button, activate_time)
 
         def confirm_or_quit(self):
-            if self._confirm_quit():
-                self.quit()
+            if self.rec is not None and not self._confirm_quit():
+                return
+            self.quit()
 
         def _server_timestamp(self):
             ts = int(Gtk.get_current_event_time() or 0)
@@ -872,11 +1160,19 @@ def run_gui(cfg, keys):
             return 0
 
         def _ensure_foreground(self):
-            if self.win.get_visible() and not self.win.is_active():
+            self._foreground_timer_id = 0
+            gdk_win = self.win.get_window()
+            is_iconified = bool(
+                gdk_win is not None and (gdk_win.get_state() & Gdk.WindowState.ICONIFIED)
+            )
+            if self.win.get_visible() and (is_iconified or not self.win.is_active()):
+                if is_iconified:
+                    self.win.deiconify()
                 ts = self._server_timestamp()
                 if ts:
                     self.win.present_with_time(ts)
-                gdk_win = self.win.get_window()
+                else:
+                    self.win.present()
                 if gdk_win is not None and hasattr(gdk_win, "get_xid"):
                     try:
                         activate_window_xid(gdk_win.get_xid())
@@ -886,11 +1182,25 @@ def run_gui(cfg, keys):
             return False
 
         def show(self):
-            self.win.show_all()
-            self.win.deiconify()   # vuelve desde la bandeja o desde minimizada
+            if self._hide_tray_idle_id:
+                GLib.source_remove(self._hide_tray_idle_id)
+                self._hide_tray_idle_id = 0
+            if self._foreground_timer_id:
+                GLib.source_remove(self._foreground_timer_id)
+                self._foreground_timer_id = 0
+            self._ignore_iconify_until = time.monotonic() + 0.6
+            self.win.deiconify()
+            self.win.show()
+            self.win.deiconify()
             self.win.set_urgency_hint(False)
             ts = self._server_timestamp()
             gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                try:
+                    gdk_win.deiconify()
+                    gdk_win.raise_()
+                except Exception:
+                    pass
             if ts:
                 self.win.present_with_time(ts)
                 if gdk_win is not None:
@@ -900,12 +1210,18 @@ def run_gui(cfg, keys):
                         pass
             else:
                 self.win.present()
-            GLib.timeout_add(40, self._ensure_foreground)
+            self._foreground_timer_id = GLib.timeout_add(50, self._ensure_foreground)
 
         def quit(self):
             if self._quitting:
                 return
             self._quitting = True
+            if self._hide_tray_idle_id:
+                GLib.source_remove(self._hide_tray_idle_id)
+                self._hide_tray_idle_id = 0
+            if self._foreground_timer_id:
+                GLib.source_remove(self._foreground_timer_id)
+                self._foreground_timer_id = 0
             for dlg in reversed(list(self._open_dialogs)):
                 try:
                     if dlg is self._settings_dialog:
@@ -933,6 +1249,7 @@ def run_gui(cfg, keys):
                 config.SOCK.unlink(missing_ok=True)
             except Exception:
                 pass
+            self._cancel_tray_click_timer()
             ind = getattr(self, "indicator", None)
             if ind is not None:
                 try:
@@ -944,6 +1261,10 @@ def run_gui(cfg, keys):
                 except Exception:
                     pass
             self.hud.destroy()
+            try:
+                self.chat.clear()
+            except Exception:
+                pass
             try:
                 self.win.destroy()
             except Exception:
@@ -976,8 +1297,19 @@ def run_gui(cfg, keys):
             return resp == Gtk.ResponseType.ACCEPT
 
         def on_delete(self, *_):
-            """La X de la ventana pide confirmación en vez de cerrar a la primera."""
+            """Comportamiento configurable al pulsar la X de la ventana."""
             if self._quitting:
+                return False
+            behavior = resolve_close_behavior(
+                config.close_action(self.cfg),
+                has_indicator=self.indicator is not None,
+                is_recording=self.rec is not None,
+            )
+            if behavior == "hide":
+                self._send_to_tray()
+                return True
+            if behavior == "quit":
+                self.quit()
                 return False
             if not self._confirm_quit():
                 return True          # cancela el cierre
@@ -985,7 +1317,12 @@ def run_gui(cfg, keys):
             return False
 
         def on_key(self, _win, evento):
-            """Esc mientras grabas o suena TTS: cancela la grabación o para la voz."""
+            """Ctrl+Q cierra la app; Esc cancela grabación o para la voz."""
+            if (evento.state & Gdk.ModifierType.CONTROL_MASK) and evento.keyval in (
+                Gdk.KEY_q, Gdk.KEY_Q
+            ):
+                self.confirm_or_quit()
+                return True
             if evento.keyval == Gdk.KEY_Escape:
                 if self.rec is not None:
                     self._cancelar_grabacion()
@@ -1017,19 +1354,50 @@ def run_gui(cfg, keys):
             self.hud.show_state("cancelled", i18n.t("hud.cancelled"), auto_hide_ms=1100)
             return False
 
-        def on_window_state(self, _win, event):
-            """Minimizar = a la bandeja (solo si hay icono donde volver)."""
-            if not (event.new_window_state & Gdk.WindowState.ICONIFIED):
-                return False
-            if self.indicator is None:
-                return False         # sin bandeja: minimizar normal, para no perder la ventana
+        def _send_to_tray(self):
             self.win.hide()
+            # Limpia el estado interno iconify_initially de GTK3 mientras la ventana está oculta.
+            self.win.deiconify()
             if not self._tray_hint_shown:
                 self._tray_hint_shown = True
-                self._append("Sigue en la bandeja (icono 🎤). Pulsa ahí para volver, "
-                             "o usa Ctrl+Alt+D para dictar sin abrir la ventana.\n\n", "sys")
-            self.status.set_text("En la bandeja · Ctrl+Alt+D para dictar")
-            return True              # no llegues a minimizar de verdad
+                self._append_notice(i18n.t("msg.tray_hint"), level="sys")
+            self.status.set_text(i18n.t("status.in_tray"))
+
+        def _hide_to_tray(self):
+            self._hide_tray_idle_id = 0
+            if (self._quitting or self.indicator is None
+                    or not config.minimize_to_tray(self.cfg)
+                    or not self.win.get_visible()):
+                return False
+            if time.monotonic() < self._ignore_iconify_until:
+                return False
+            gdk_win = self.win.get_window()
+            if gdk_win is None:
+                return False
+            state = gdk_win.get_state()
+            if not (state & Gdk.WindowState.ICONIFIED) or (state & Gdk.WindowState.WITHDRAWN):
+                return False
+            self._send_to_tray()
+            return False
+
+        def on_window_state(self, _win, event):
+            """Oculta a la bandeja al minimizar solo si está activado y hay bandeja."""
+            if should_hide_on_window_state(
+                event.changed_mask,
+                event.new_window_state,
+                Gdk.WindowState.ICONIFIED,
+                Gdk.WindowState.WITHDRAWN,
+                has_indicator=(
+                    self.indicator is not None and config.minimize_to_tray(self.cfg)
+                ),
+                visible=self.win.get_visible(),
+                quitting=self._quitting,
+                now=time.monotonic(),
+                ignore_until=self._ignore_iconify_until,
+            ):
+                if not self._hide_tray_idle_id:
+                    self._hide_tray_idle_id = GLib.idle_add(self._hide_to_tray)
+            return False
 
         # ---- socket para el atajo global
         def _start_socket(self):
@@ -1040,7 +1408,7 @@ def run_gui(cfg, keys):
                 os.chmod(config.SOCK, 0o600)
                 s.listen(8)
             except Exception as e:
-                self._append(f"[aviso] atajo global desactivado: {e}\n", "sys")
+                self._append_notice(f"[aviso] atajo global desactivado: {e}", level="warn")
                 return
 
             def handle(conn):
@@ -1100,18 +1468,21 @@ def run_gui(cfg, keys):
             if self.cfg.get("ptt_enabled"):
                 self._start_ptt()
             else:
-                self._append(i18n.t("msg.ptt_disabled"), "sys")
+                self._append_notice(i18n.t("msg.ptt_disabled").strip(), level="sys")
                 self.status.set_text(i18n.t("status.ptt_disabled"))
             return False
 
         def _ptt_estado(self, texto, clave):
             """Dice en la ventana si el vigilante arrancó o por qué no."""
             if texto == "listo":
-                self._append(f"Manos libres activo: mantén {clave} (keycode "
-                             f"{PTT_KEYS.get(clave, 78)}) para hablar, suelta para transcribir.\n", "sys")
+                self._append_notice(
+                    f"Manos libres activo: mantén {clave} (keycode "
+                    f"{PTT_KEYS.get(clave, 78)}) para hablar, suelta para transcribir.",
+                    level="sys",
+                )
                 self.status.set_text(f"Manos libres activo · {clave}")
             else:
-                self._append(f"⚠ Manos libres desactivado: {texto}\n", "sys")
+                self._append_notice(f"⚠ Manos libres desactivado: {texto}", level="warn")
                 self.status.set_text(f"Manos libres: {texto}")
             return False
 
@@ -1172,7 +1543,7 @@ def run_gui(cfg, keys):
             modelo_vad = cargar_silero() if vad_activo else None
             if vad_activo and modelo_vad is None:
                 vad_activo = False
-                self._append("⚠ No puedo cargar Silero VAD; usaré la parada manual en esta grabación.\n", "sys")
+                self._append_notice("⚠ No puedo cargar Silero VAD; usaré la parada manual en esta grabación.", level="warn")
             if vad_activo:
                 # Corta sola al dejar de hablar; el audio se queda en memoria.
                 self.rec = RecorderVAD(
@@ -1302,6 +1673,7 @@ def run_gui(cfg, keys):
             self.hud.show_state("transcribing", i18n.t("hud.transcribing"), format_stt_indicator(cfg))
 
             def worker():
+                stream_id = None
                 try:
                     text, cost = transcribe(path, cfg, keys)
                     if not text:
@@ -1310,7 +1682,7 @@ def run_gui(cfg, keys):
                         GLib.idle_add(self.hud.show_state, "cancelled", i18n.t("hud.no_speech"), "", 1600)
                         return
                     text = apply_replacements(text, cfg)   # diccionario propio
-                    GLib.idle_add(self._append_copyable, f"Tú: {text}", text, "you")
+                    GLib.idle_add(self._append_user_message, text)
                     if config.mode(cfg) == "homeassistant":
                         # modo domótica: la frase va a Assist y respondemos con lo que diga HA
                         texto = text
@@ -1322,13 +1694,14 @@ def run_gui(cfg, keys):
                             )
                             texto = apply_replacements(
                                 polish_text(text, cfg, keys, self.session_id), cfg)
-                            self._append_idle(f"→ {texto}\n", "sys")
+                            if texto.strip() != text.strip():
+                                GLib.idle_add(self._append_polished_message, texto, text)
                         self._set_status("Enviando a Home Assistant…")
                         GLib.idle_add(self.hud.show_state, "thinking", i18n.t("hud.sending_ha"), "")
                         try:
                             dicho, tipo = ha_say(texto, cfg, keys)
                         except Exception as e:
-                            self._append_idle(f"[error] {e}\n\n", "sys")
+                            self._append_notice_idle(f"Error: {e}", level="error")
                             self._set_status(f"Error: {e}")
                             GLib.idle_add(self._set_icon, "normal")
                             GLib.idle_add(self.hud.show_state, "error", i18n.t("hud.error"), str(e)[:80], 3000)
@@ -1351,7 +1724,8 @@ def run_gui(cfg, keys):
                         return
                     user_msg = {"role": "user", "content": text}
                     self.history.append(user_msg)
-                    self._append_idle(f"{i18n.t('app.title')}: ", "sys")
+                    stream_id = uuid.uuid4().hex
+                    GLib.idle_add(self._begin_assistant_stream, stream_id)
                     use_web = bool(cfg.get("web_search", False))
                     self._set_status(i18n.t("status.searching_web") if use_web else "Pensando…")
                     GLib.idle_add(
@@ -1362,7 +1736,7 @@ def run_gui(cfg, keys):
                     holder = {"t0": time.time()}
 
                     def on_delta(piece):
-                        GLib.idle_add(self._append, piece, "bot")
+                        GLib.idle_add(self._append_assistant_delta, stream_id, piece)
 
                     try:
                         answer, usage = ask_llm(
@@ -1374,21 +1748,31 @@ def run_gui(cfg, keys):
                         raise
                     self.history.append({"role": "assistant", "content": answer})
                     dt = time.time() - holder["t0"]
+                    meta_bits = [f"{dt:.1f} s"]
                     bits = [f"Listo · {dt:.1f} s"]
                     if cost is not None:
-                        bits.append(f"STT ${cost:.4f}")
+                        stt_bit = f"STT ${cost:.4f}"
+                        bits.append(stt_bit)
+                        meta_bits.append(stt_bit)
                     if usage.get("total_tokens"):
-                        bits.append(f"{usage.get('total_tokens')} tok")
-                    GLib.idle_add(self._finish_answer, answer, bits, text, speak_flag)
+                        tok_bit = f"{usage.get('total_tokens')} tok"
+                        bits.append(tok_bit)
+                        meta_bits.append(tok_bit)
+                    GLib.idle_add(
+                        self._finish_answer, answer, bits, text, speak_flag,
+                        stream_id, " · ".join(meta_bits),
+                    )
                     if speak_flag:
                         self._speak_async(answer, cfg, keys)
                 except Exception as e:
+                    if stream_id is not None:
+                        GLib.idle_add(self._fail_assistant_stream, stream_id)
                     transcript = locals().get("text")
                     if (transcript and config.mode(cfg) == "answer"
                             and cfg.get("copy_transcript") and cfg.get("copy_reply", True)):
                         # Si el LLM falla, el dictado todavía queda disponible.
                         GLib.idle_add(self._maybe_copy_transcript, transcript)
-                    self._append_idle(f"[error] {e}\n\n", "sys")
+                    self._append_notice_idle(f"Error: {e}", level="error")
                     self._set_status(f"Error: {e}")
                     GLib.idle_add(self._set_icon, "normal")
                     GLib.idle_add(self.hud.show_state, "error", i18n.t("hud.error"), str(e)[:80], 3000)
@@ -1411,20 +1795,17 @@ def run_gui(cfg, keys):
             if self.busy or self.rec is not None:
                 return
             self.history.clear()
+            self._stream_entries.clear()
             self.session_id = str(uuid.uuid4())
-            self.buf.set_text("")
-            self._append(i18n.t("msg.new_conversation"), "sys")
+            self.chat.clear()
+            self.chat.add_notice(i18n.t("msg.new_conversation").strip(), level="sys")
             self.status.set_text(i18n.t("status.new_conversation"))
 
         def on_copy_conversation(self, *_):
             """Copia el texto seleccionado en pantalla o, si no hay selección, toda la conversación."""
-            bounds = self.buf.get_selection_bounds()
-            has_selection = bool(bounds and len(bounds) == 2)
-            if has_selection:
-                texto = self.buf.get_text(bounds[0], bounds[1], False)
-            else:
-                texto = self.buf.get_text(self.buf.get_start_iter(), self.buf.get_end_iter(), False)
-            texto = texto.replace("\ufffc", "")
+            selected = self.chat.get_selected_text()
+            has_selection = bool(selected.strip())
+            texto = selected if has_selection else self.chat.export_conversation_text()
             if not texto.strip():
                 self.status.set_text(i18n.t("status.nothing_to_copy"))
                 return False
@@ -1493,9 +1874,7 @@ def run_gui(cfg, keys):
             ok = copy_to_clipboard(text)
             historial_add(self.cfg, text, "transcribe", "pulido" if original else "")
             if original:
-                self._append_copyable(f"Pulido: {text}", text, "bot")
-                self._append(f"   (tal cual se oyó: {original})\n", "sys")
-            self._append("\n", "sys")
+                self._append_polished_message(text, original=original)
             insertar = bool(self.cfg.get("auto_paste")) and ok
             if insertar:
                 modo = "escribiendo" if (self.cfg.get("insert_method") or "clipboard") == "type" else "pegando"
@@ -1520,7 +1899,9 @@ def run_gui(cfg, keys):
 
         def _finish_ha(self, dicho, tipo, frase=""):
             """Respuesta de Home Assistant: a pantalla, al portapapeles y en voz si toca."""
-            self._append_copyable(f"🏠 {dicho}", dicho, "bot")
+            self.chat.add_message(
+                "ha", i18n.t("chat.role.ha"), dicho, copy_text=dicho, meta=tipo or ""
+            )
             historial_add(self.cfg, frase, "homeassistant", dicho)
             bits = ["Home Assistant" + (f" · {tipo}" if tipo else "")]
             if self.cfg.get("copy_reply", True) and dicho:
@@ -1535,9 +1916,9 @@ def run_gui(cfg, keys):
                 self.hud.show_state("done", i18n.t("hud.done"), dicho[:48], auto_hide_ms=1800)
             return False
 
-        def _finish_answer(self, answer, bits, transcript="", will_speak=False):
-            self._append_copy_button(answer)
-            self._append("\n\n")
+        def _finish_answer(self, answer, bits, transcript="", will_speak=False,
+                           stream_id=None, card_meta=""):
+            self._finish_assistant_stream(stream_id, answer, meta=card_meta)
             self._icono_listo_un_momento()
             historial_add(self.cfg, answer, "answer")
             texto = config.answer_clipboard_text(self.cfg, answer, transcript)
