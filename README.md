@@ -11,6 +11,10 @@ hora local actual, búsqueda web (**OpenRouter** o **SearXNG** local) y lectura 
 Ctrl+Alt+D → graba (micro) → Ctrl+Alt+D → transcribe → texto o respuesta (y en voz si quieres)
 ```
 
+<p align="center">
+  <img src="docs/screenshot-main.png" alt="Ventana principal de DictaSTT en Linux Mint" width="460">
+</p>
+
 > **Nota sobre compatibilidad**: el nombre visible de la app es **DictaSTT**, pero de momento se
 > mantienen los nombres de archivo/rutas internos (`dictado.py`, `dictado-toggle`, `~/.config/dictado`)
 > para no romper instalaciones ni atajos existentes.
