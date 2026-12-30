@@ -11,6 +11,7 @@ from .backends import (
     ha_discover_agents,
     ha_say,
     load_cached_openrouter_models,
+    probe_whisper_cuda,
     searxng_ping,
     unload_whisper_models,
     voices_for_tts_model,
@@ -468,6 +469,32 @@ def open_settings_dialog(app, Gtk, GLib):
         ["tiny", "base", "small", "medium", "large-v3-turbo"],
         app.cfg.get("whisper_model", "small"),
     )
+    cuda_info = probe_whisper_cuda()
+    if cuda_info.get("available"):
+        whisper_device_status = i18n.t(
+            "settings.whisper_device.status.ready",
+            compute=cuda_info.get("compute_type") or "float16",
+        )
+    elif int(cuda_info.get("gpu_count") or 0) > 0:
+        whisper_device_status = i18n.t(
+            "settings.whisper_device.status.missing",
+            missing=", ".join(cuda_info.get("missing") or ("cuDNN 9",)),
+        )
+    else:
+        whisper_device_status = i18n.t("settings.whisper_device.status.cpu_only")
+    row_whisper_device, c_whisper_device = card_stt["add_combo"](
+        i18n.t("settings.whisper_device"),
+        [
+            ("auto", i18n.t("settings.whisper_device.auto")),
+            ("cpu", i18n.t("settings.whisper_device.cpu")),
+            ("cuda", i18n.t("settings.whisper_device.cuda")),
+        ],
+        config.whisper_device(app.cfg),
+        whisper_device_status,
+    )
+    whisper_device_tip = i18n.t("settings.whisper_device.tip")
+    row_whisper_device.set_tooltip_text(whisper_device_tip)
+    c_whisper_device.set_tooltip_text(whisper_device_tip)
     row_whisper_cache, c_whisper_cache = card_stt["add_combo"](
         i18n.t("settings.whisper_cache_mode"),
         [
@@ -791,6 +818,7 @@ def open_settings_dialog(app, Gtk, GLib):
         stt_id = c_stt.get_active_id() or "local"
         is_local = stt_id == "local"
         row_whisper.set_visible(is_local)
+        row_whisper_device.set_visible(is_local)
         row_whisper_cache.set_visible(is_local)
         row_whisper_idle.set_visible(is_local and (c_whisper_cache.get_active_id() == "idle"))
         row_or_stt.set_visible(stt_id == "openrouter")
@@ -1067,6 +1095,7 @@ def open_settings_dialog(app, Gtk, GLib):
                 "ha_agent": c_ha_agent.get_active_id() or "",
                 "stt_backend": c_stt.get_active_id() or "local",
                 "whisper_model": c_whisper.get_active_id() or config.DEFAULTS["whisper_model"],
+                "whisper_device": c_whisper_device.get_active_id() or config.DEFAULTS["whisper_device"],
                 "whisper_cache_mode": c_whisper_cache.get_active_id() or "keep",
                 "whisper_idle_minutes": max(1, int(sp_whisper_idle.get_value_as_int())),
                 "openrouter_stt_model": _combo_entry_text(c_or_stt) or config.DEFAULTS["openrouter_stt_model"],
@@ -1122,12 +1151,14 @@ def open_settings_dialog(app, Gtk, GLib):
         old_hud_mode = config.hud_mode(app.cfg)
         old_hud_pos = app.cfg.get("hud_position", "bottom-center")
         old_whisper_model = app.cfg.get("whisper_model", config.DEFAULTS["whisper_model"])
+        old_whisper_device = config.whisper_device(app.cfg)
         old_ui_lang = app.cfg.get("ui_language", "auto")
 
         app.cfg.update(new_cfg)
         config.save_config(app.cfg)
         if (new_cfg["stt_backend"] != "local"
                 or new_cfg["whisper_model"] != old_whisper_model
+                or new_cfg["whisper_device"] != old_whisper_device
                 or new_cfg["whisper_cache_mode"] == "unload"):
             unload_whisper_models()
         elif new_cfg["whisper_cache_mode"] == "idle":
