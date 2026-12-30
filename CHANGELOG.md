@@ -3,6 +3,23 @@
 Todos los cambios notables de **DictaSTT** se documentan en este archivo.
 Este proyecto sigue [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-30
+
+### Añadido
+- **Selector opcional de dispositivo Whisper (`whisper_device`: `auto` / `cpu` / `cuda`)** en *Configuración → Transcripción y voz*:
+  - Detección automática de GPU NVIDIA + CUDA 12 + cuDNN 9 (`probe_whisper_cuda()`) con precarga transparente de librerías opcionales en `.venv` (sin añadir dependencias GPU a `requirements.txt` ni a `instalar-dictado.sh`).
+  - Subtítulo dinámico con el hardware detectado, tooltip explicativo con los requisitos opcionales y liberación inmediata de RAM/VRAM al cambiar de dispositivo.
+  - Fallback automático a CPU (`int8`) en modo `auto` si CUDA falla en tiempo de ejecución (por ejemplo, sin VRAM al tener un LLM local cargado).
+  - Reporte `Whisper dispositivo` en `--selftest` y guía opcional *Aceleración por GPU NVIDIA (opcional)* en `README.md`.
+
+### Corregido
+- **Icono duplicado en el panel de Cinnamon al iniciar sesión**: `should_use_xapp_tray()` mantiene `XApp.StatusIcon` nativo en escritorios XApp (`X-Cinnamon`/`MATE`/`XFCE`) aunque el applet `xapp-status` aún no se haya registrado en D-Bus al arrancar, evitando caer a `AyatanaAppIndicator3` (doble icono en `systray` + `xapp-status`). Añadido `X-GNOME-Autostart-Delay=5` en `instalar-dictado.sh`.
+- **Última sílaba/palabra cortada al soltar el botón o PTT**: captura de baja latencia en `parecord` (`--latency-msec=40`) y cola de gracia no bloqueante de `300 ms` (`STOP_TAIL_MS`) antes de detener el grabador y emitir el pitido de parada.
+- **«Guardar último audio» en modo Silero VAD**: `preserve_recording()` ahora guarda también el audio en memoria (`numpy`) en `ultima-grabacion.wav` (escritura atómica con permisos `600`) al finalizar una grabación con `RecorderVAD`.
+
+### Tests
+- Suite ampliada a **72 tests unitarios** (dispositivo Whisper, fallback CUDA → CPU, detección XApp en arranque, baja latencia `parecord` y guardado de audio VAD).
+
 ## [0.3.0] - 2026-12-30
 
 Tercera versión con conversación moderna en tarjetas, HUD de 3 modos con ocultación en pantalla completa, doble clic configurable en la bandeja, comportamiento de cierre/minimizado de app en segundo plano y corrección del bloqueo al restaurar.

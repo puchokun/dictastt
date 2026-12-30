@@ -24,6 +24,7 @@ HISTORY_FILE = STATE_DIR / "historial.jsonl"
 HUD_MODES = ("always", "active", "never")
 TRAY_DOUBLE_CLICK_ACTIONS = ("show", "toggle", "cycle_hud", "none")
 CLOSE_ACTIONS = ("tray", "ask", "quit")
+WHISPER_DEVICES = ("auto", "cpu", "cuda")
 
 _LEGACY_SYSTEM_PROMPT = (
     "Eres un asistente breve y directo. Respondes en español a lo que el usuario te dicta. "
@@ -34,6 +35,7 @@ DEFAULTS = {
     "ui_language": "auto",               # auto | es | en (idioma de la interfaz)
     "stt_backend": "local",              # local | openrouter
     "whisper_model": "small",            # tiny, base, small, medium, large-v3-turbo
+    "whisper_device": "auto",            # auto | cpu | cuda (GPU NVIDIA opcional con cuDNN 9)
     "whisper_cache_mode": "keep",        # keep | idle | unload
     "whisper_idle_minutes": 5,           # minutos antes de liberar en modo idle
     "audio_source": "",                  # vacío = micrófono por defecto del sistema
@@ -250,6 +252,12 @@ def close_action(cfg):
 def minimize_to_tray(cfg):
     """True si minimizar (_) debe ocultar la ventana a la bandeja."""
     return bool(cfg.get("minimize_to_tray", DEFAULTS["minimize_to_tray"]))
+
+
+def whisper_device(cfg):
+    """Dispositivo para faster-whisper local: 'auto', 'cpu' o 'cuda'."""
+    val = str(cfg.get("whisper_device", DEFAULTS["whisper_device"]) or "").strip().lower()
+    return val if val in WHISPER_DEVICES else DEFAULTS["whisper_device"]
 
 
 def needs_llm(cfg):

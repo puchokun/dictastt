@@ -55,6 +55,7 @@ Exec="$DIR/.venv/bin/python" "$DIR/dictado.py"
 Icon=audio-input-microphone
 Terminal=false
 X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5
 EOF
 echo "    $HOME/.config/autostart/dictado.desktop"
 
