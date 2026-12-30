@@ -3,6 +3,7 @@
 import math
 
 from . import i18n
+from .desktop import X11FullscreenDetector
 
 try:
     import cairo
@@ -155,7 +156,8 @@ class DictationHUD:
 
     def __init__(self, Gtk, Gdk, GLib, Pango, cfg,
                  on_start=None, on_stop=None, on_cancel=None, on_stop_tts=None,
-                 on_position_changed=None, on_context_menu=None):
+                 on_position_changed=None, on_context_menu=None,
+                 fullscreen_detector=None):
         self.Gtk = Gtk
         self.Gdk = Gdk
         self.GLib = GLib
@@ -179,6 +181,12 @@ class DictationHUD:
         self._drag = None
         self._pending_reposition = False
         self._reposition_attempts = 0
+        self._fs_detector = (
+            fullscreen_detector if fullscreen_detector is not None else X11FullscreenDetector()
+        )
+        self._fs_timer = 0
+        self._fullscreen_suppressed = False
+        self._last_monitor_rect = None
 
         self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.win.set_title("DictaSTT HUD")
@@ -391,6 +399,7 @@ class DictationHUD:
             self.cfg["hud_position"] = "custom"
             self.cfg["hud_x"] = last_x
             self.cfg["hud_y"] = last_y
+            self._last_monitor_rect = None
             if (last_x + cur_w / 2.0) >= (wx + ww / 2.0):
                 self.cfg["hud_anchor"] = "right"
                 self.cfg["hud_right_x"] = int(last_x + cur_w)
@@ -469,17 +478,75 @@ class DictationHUD:
         self.hide(force=False)
         return False
 
+    def _cancel_fs_timer(self):
+        if self._fs_timer:
+            self.GLib.source_remove(self._fs_timer)
+            self._fs_timer = 0
+
+    def _sync_fs_timer(self):
+        needed = bool(
+            self.cfg.get("hud_enabled", True)
+            and self.cfg.get("hud_always_visible", False)
+            and self.cfg.get("hud_hide_fullscreen", True)
+        )
+        if needed and not self._fs_timer:
+            self._fs_timer = self.GLib.timeout_add(600, self._poll_fullscreen)
+        elif not needed:
+            self._cancel_fs_timer()
+
+    def _own_xids(self):
+        gdk_win = self.win.get_window()
+        if gdk_win is not None and hasattr(gdk_win, "get_xid"):
+            try:
+                return (gdk_win.get_xid(),)
+            except Exception:
+                pass
+        return ()
+
+    def _should_hide_for_fullscreen(self):
+        if not self.cfg.get("hud_hide_fullscreen", True) or self._fs_detector is None:
+            return False
+        rect = self._get_monitor_rect()
+        return bool(
+            self._fs_detector.has_fullscreen_on_monitor(rect, exclude_xids=self._own_xids())
+        )
+
+    def _poll_fullscreen(self):
+        if not (self.cfg.get("hud_enabled", True)
+                and self.cfg.get("hud_always_visible", False)
+                and self.cfg.get("hud_hide_fullscreen", True)):
+            self._fs_timer = 0
+            return False
+        if self.state != "idle" or self._drag:
+            return True
+        fs = self._should_hide_for_fullscreen()
+        if fs and not self._fullscreen_suppressed:
+            self._fullscreen_suppressed = True
+            self._pending_reposition = False
+            self.win.hide()
+        elif not fs and self._fullscreen_suppressed:
+            self._fullscreen_suppressed = False
+            self.show_idle()
+        return True
+
     def show_idle(self):
         """Muestra la pastilla compacta en reposo para dictar en un clic sin robar foco."""
         if not self.cfg.get("hud_enabled", True) or not self.cfg.get("hud_always_visible", False):
             self.hide(force=True)
             return False
 
+        self._sync_fs_timer()
         self._cancel_hide_timer()
         self._cancel_pulse_timer()
         self.state = "idle"
         self._last_sec = -1
         self._bars = [0.0] * 5
+        if self._should_hide_for_fullscreen():
+            self._fullscreen_suppressed = True
+            self._pending_reposition = False
+            self.win.hide()
+            return False
+        self._fullscreen_suppressed = False
         self._set_dot_state("idle")
 
         self.grip.show()
@@ -497,6 +564,7 @@ class DictationHUD:
         self.win.resize(1, 1)
         self.win.show()
         self._schedule_reposition()
+        self._get_monitor_rect()
         return False
 
     def show_state(self, state, title, detail="", auto_hide_ms=0, show_meter=False):
@@ -506,6 +574,7 @@ class DictationHUD:
             return False
 
         self._cancel_hide_timer()
+        self._fullscreen_suppressed = False
         prev_state = self.state
         was_visible = self.win.get_visible()
         self.state = state
@@ -585,10 +654,10 @@ class DictationHUD:
         self.meter.queue_draw()
         return False
 
-    def _get_workarea(self):
+    def _get_monitor(self, use_window=False):
         display = self.Gdk.Display.get_default()
         if display is None:
-            return (0, 0, 1280, 720)
+            return None
         monitor = None
         if self.cfg.get("hud_position") == "custom":
             custom = _valid_custom_pos((self.cfg.get("hud_x"), self.cfg.get("hud_y")))
@@ -597,6 +666,12 @@ class DictationHUD:
                     monitor = display.get_monitor_at_point(custom[0], custom[1])
                 except Exception:
                     monitor = None
+        if monitor is None and use_window:
+            try:
+                if self.win.get_visible() and self.win.get_window() is not None:
+                    monitor = display.get_monitor_at_window(self.win.get_window())
+            except Exception:
+                monitor = None
         if monitor is None:
             try:
                 seat = display.get_default_seat()
@@ -617,6 +692,10 @@ class DictationHUD:
                     monitor = display.get_monitor(0)
             except Exception:
                 monitor = None
+        return monitor
+
+    def _get_workarea(self):
+        monitor = self._get_monitor(use_window=False)
         if monitor is not None:
             try:
                 wa = monitor.get_workarea()
@@ -624,6 +703,25 @@ class DictationHUD:
             except Exception:
                 pass
         return (0, 0, 1280, 720)
+
+    def _get_monitor_rect(self):
+        is_custom = (
+            self.cfg.get("hud_position") == "custom"
+            and _valid_custom_pos((self.cfg.get("hud_x"), self.cfg.get("hud_y"))) is not None
+        )
+        if not is_custom and not self.win.get_visible() and self._last_monitor_rect is not None:
+            return self._last_monitor_rect
+        monitor = self._get_monitor(use_window=True)
+        if monitor is not None:
+            try:
+                g = monitor.get_geometry()
+                scale = max(1, int(monitor.get_scale_factor() or 1))
+                rect = (g.x * scale, g.y * scale, g.width * scale, g.height * scale)
+                self._last_monitor_rect = rect
+                return rect
+            except Exception:
+                pass
+        return self._last_monitor_rect
 
     def _compute_target_pos(self, actual_size=None):
         workarea = self._get_workarea()
@@ -706,6 +804,7 @@ class DictationHUD:
 
     def apply_config(self, preview=False):
         """Aplica cambios de configuración del HUD en caliente."""
+        self._sync_fs_timer()
         if not self.cfg.get("hud_enabled", True):
             self.hide(force=True)
             return False
@@ -725,6 +824,13 @@ class DictationHUD:
         elif self.state == "idle":
             if not self.cfg.get("hud_always_visible", False):
                 self.hide(force=True)
+            elif not self.cfg.get("hud_hide_fullscreen", True) and self._fullscreen_suppressed:
+                self._fullscreen_suppressed = False
+                self.show_idle()
+            elif self.cfg.get("hud_hide_fullscreen", True):
+                self._poll_fullscreen()
+                if not self._fullscreen_suppressed:
+                    self._schedule_reposition()
             else:
                 self._schedule_reposition()
         else:
@@ -738,6 +844,8 @@ class DictationHUD:
             return False
         self._cancel_hide_timer()
         self._cancel_pulse_timer()
+        self._cancel_fs_timer()
+        self._fullscreen_suppressed = False
         self._pending_reposition = False
         self._reposition_attempts = 0
         self.state = "hidden"
@@ -749,4 +857,9 @@ class DictationHUD:
     def destroy(self):
         """Libera la ventana del HUD al salir de la aplicación."""
         self.hide(force=True)
+        if self._fs_detector is not None:
+            try:
+                self._fs_detector.close()
+            except Exception:
+                pass
         self.win.destroy()
