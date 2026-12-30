@@ -21,21 +21,22 @@ Ctrl+Alt+D → graba (micro) → Ctrl+Alt+D → transcribe → texto o respuesta
 dictado.py                  # Punto de entrada CLI y re-exportación compatible
 dictado-toggle              # Script lanzador para el atajo global
 dictado_app/
-  ├── __init__.py           # Versión de la aplicación (0.2.0)
+  ├── __init__.py           # Versión de la aplicación (0.3.0)
   ├── config.py             # Rutas, permisos 600/700, config.json y keys.env (multiplataforma)
   ├── i18n.py               # Catálogos de idioma en JSON con fallback a 'es' (multiplataforma)
   ├── history.py            # Diccionario de reemplazos e historial JSONL (multiplataforma)
   ├── backends.py           # STT, LLM (OpenRouter + catálogos/voces), búsqueda web, HA y fecha/hora
   ├── audio.py              # Grabación, selector de micro, Silero VAD, tonos y TTS en streaming
-  ├── desktop.py            # X11/xdotool, activación de ventana, bloqueo flock, portapapeles, notificaciones, PTT y socket Unix
-  ├── hud.py                # Pastilla flotante GTK3 (estado, nivel de voz, modo compacto y menú)
+  ├── desktop.py            # X11/xdotool, detección de pantalla completa, bloqueo flock, portapapeles, notificaciones, PTT y socket Unix
+  ├── hud.py                # Pastilla flotante GTK3 (estado, nivel de voz, 3 modos y menú)
+  ├── chat_view.py          # Tarjetas de conversación modernas con streaming y botón Copiar
   ├── settings_dialog.py    # Diálogo de Configuración con barra lateral en 6 secciones (Gtk.StackSidebar)
-  └── gui.py                # Ventana principal GTK3 y bandeja del sistema
+  └── gui.py                # Ventana principal GTK3 y bandeja (XApp.StatusIcon / AppIndicator3 / StatusIcon)
 locales/
   ├── es.json               # Interfaz en español
   └── en.json               # Interfaz en inglés
 tests/
-  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (56 tests)
+  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (67 tests)
 ```
 
 Para añadir un nuevo idioma a la interfaz, basta con copiar [locales/en.json](locales/en.json) como
@@ -97,15 +98,15 @@ Teclado → Atajos).
 
 ## Uso
 
-- **Ventana principal rediseñada**: cabecera limpia con 4 botones simbólicos agrupados (`Nuevo`, `Copiar`, `Historial`, `Configuración`), subtítulo con el motor STT activo en todo momento (`💻 STT local · small` o `☁️ STT OpenRouter · …`), tarjeta de conversación redondeada, selector segmentado de modo, chips rápidos etiquetados (`🔊 Voz`, botón contextual rojo `🔇` solo mientras habla, `🌐 Web`, `📋 Auto-copiar`), botón principal de grabación y barra inferior con indicador de estado y atajo.
+- **Ventana principal rediseñada**: cabecera limpia con 4 botones simbólicos agrupados (`Nuevo`, `Copiar`, `Historial`, `Configuración`), subtítulo con el motor STT activo en todo momento (`💻 STT local · small` o `☁️ STT OpenRouter · …`), **tarjetas de conversación modernas** diferenciadas por rol con hora, metadatos y streaming en vivo, selector segmentado de modo, chips rápidos etiquetados (`🔊 Voz`, botón contextual rojo `🔇` solo mientras habla, `🌐 Web`, `📋 Auto-copiar`), botón principal de grabación y barra inferior con indicador de estado y atajo.
 - **HUD flotante discreto** (`hud.py`):
   - Pastilla redondeada siempre encima y sin robar foco (`NOTIFICATION`), con tamaño constante en estados activos (`360 × 42 px`) y medidor de nivel de voz en vivo de 5 barras en modo VAD.
-  - Modo compacto en reposo opcional (`hud_always_visible`) para lanzar dictados con un clic sin perder el foco del cursor.
+  - **3 modos de visibilidad** (`hud_mode`): *Solo al dictar y transcribir* (`active`, por defecto), *Siempre visible* (`always`, pastilla compacta en reposo para dictar con un clic) o *Nunca* (`never`).
+  - Ocultación automática en reposo si hay una app o vídeo a pantalla completa en ese monitor (`hud_hide_fullscreen`).
   - Arrastrable con el ratón: guarda su posición y se ancla automáticamente al borde derecho cuando la sueltas en la mitad derecha del monitor para no desplazarse al encoger.
-  - Menú contextual con clic derecho (cambio de modo, abrir ventana principal, ocultar HUD) e interruptor **Mostrar HUD flotante** en la bandeja del sistema.
+  - Menú contextual con clic derecho (cambio de modo de dictado, abrir ventana principal y modo del HUD) y submenú **HUD flotante** en la bandeja del sistema.
 - **Copiar texto desde la pantalla**:
-  - Botón compacto **`📋`** justo al lado de cada transcripción, texto pulido, respuesta de Home
-    Assistant y respuesta del LLM.
+  - Botón **Copiar** con icono en cada tarjeta de transcripción, texto pulido, respuesta de Home Assistant y respuesta del LLM, con confirmación visual (`Copiado`).
   - Botón **`📄 Copiar`** en la cabecera para copiar la selección actual o toda la conversación.
 - **Cancelar grabación**: pulsa `Esc` con la ventana enfocada, usa **Cancelar grabación** en el menú
   de la bandeja o ejecuta `dictado.py --cancel`.
@@ -133,7 +134,7 @@ Teclado → Atajos).
   - **Audio y grabación**: selector de **micrófono** (`pactl`), **duración máxima** (`max_record_seconds`), **Silero VAD** y **Manos libres (PTT)**.
   - **Transcripción y voz**: backend STT, modelo local Whisper, **gestión de RAM de Whisper local** (`keep` / `idle` / `unload` y minutos de espera), modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter (editable) y desplegable dinámico **Voz TTS (OpenRouter)**.
   - **IA y búsqueda**: selector editable del modelo LLM de OpenRouter con botón **Actualizar modelos** (descarga y cachea los catálogos LLM, STT y TTS + voces durante 24 h), **prompt del sistema**, **contexto (turnos anteriores)**, clave de OpenRouter (con botón mostrar/ocultar), prueba de clave y sección **Búsqueda web**.
-  - **Escritorio y HUD**: pitidos, notificaciones, **iniciar minimizada en la bandeja**, ajustes del **HUD flotante** (activar, modo compacto en reposo, posición), auto-pegado, método de inserción (`clipboard`/`type`) y acceso al **Diccionario…**.
+  - **Escritorio y HUD**: organizado en tres tarjetas — **Indicador flotante (HUD)** (modo de visibilidad en 3 opciones, ocultar en pantalla completa, posición), **Ventana y bandeja** (iniciar minimizada, doble clic en bandeja, acción al cerrar `✕`, minimizar a la bandeja `_`) y **Avisos** (pitidos, notificaciones). Auto-pegado, método de inserción (`clipboard`/`type`) y acceso al **Diccionario…** están en *General*.
   - **Home Assistant** *(solo visible si está habilitado en General)*: URL, token de larga duración, selector de agente, **Buscar agentes** y **Probar frase en HA** (con salida visible en la misma sección).
 - **Modo diccionario** (`transcribe`): al parar, el texto queda en el portapapeles. Si tienes
   `xdotool` y activas «Pegar el texto en la ventana activa», además hace `Ctrl+V` (o teclea) donde
@@ -144,7 +145,7 @@ Teclado → Atajos).
 - **Corte automático (Silero VAD)** y **Manos libres (PTT)**: en **⚙ → Voz y micro**.
 - **Avisos e icono de bandeja**: pitido breve, notificaciones `--transient` e icono por estado
   (azul reposo · rojo grabando · ámbar transcribiendo · verde listo).
-- **Cerrar la ventana** pide confirmación; **minimizar la manda a la bandeja**. Instancia única.
+- **Comportamiento de ventana y bandeja**: por defecto, **`✕` oculta la ventana en la bandeja**, **`_` minimiza normal** a la barra de tareas y **`Bandeja → Salir` / `Ctrl+Q`** cierran la app (pidiendo confirmación solo si hay una grabación en curso). El **doble clic izquierdo** (o clic central) en el icono de la bandeja (`XApp.StatusIcon` nativo en Linux Mint) es configurable para restaurar la ventana, empezar/parar grabación, cambiar el modo del HUD o abrir el menú. Instancia única.
 
 ## Configuración (`~/.config/dictado/config.json`)
 
@@ -179,12 +180,17 @@ Teclado → Atajos).
 | `feedback_sound` | `true` | Pitido al empezar y al parar |
 | `feedback_notify` | `true` | Notificación de escritorio con el estado y el texto transcrito |
 | `feedback_notify_ms` | `1200` | Cuánto dura cada aviso |
-| `hud_enabled` | `true` | Muestra la pastilla flotante discreta con el estado |
+| `hud_mode` | `active` | Visibilidad del HUD: `active` (solo al dictar/transcribir), `always` (siempre) o `never` (nunca) |
+| `hud_enabled` | `true` | Compatibilidad: sincronizado automáticamente con `hud_mode != "never"` |
 | `hud_position` | `bottom-center` | `bottom-center`, `top-center`, `top-right`, `bottom-right` o `custom` (al arrastrar) |
-| `hud_always_visible` | `false` | Mantiene una pastilla compacta en reposo para dictar con un clic sin robar foco |
+| `hud_always_visible` | `false` | Compatibilidad: sincronizado automáticamente con `hud_mode == "always"` |
+| `hud_hide_fullscreen` | `true` | Oculta el HUD en reposo si hay una app o vídeo a pantalla completa en ese monitor |
 | `hud_x` / `hud_y` | `null` | Coordenadas personalizadas del HUD tras arrastrarlo |
 | `hud_anchor` / `hud_right_x` | `left` / `null` | Anclaje horizontal al borde derecho cuando se suelta el HUD en la mitad derecha |
 | `start_minimized` | `false` | Inicia la app oculta en la bandeja del sistema |
+| `tray_double_click_action` | `show` | Doble clic en la bandeja: `show`, `toggle`, `cycle_hud` o `none` |
+| `close_action` | `tray` | Al pulsar `✕`: `tray` (ocultar en bandeja), `ask` (preguntar) o `quit` (cerrar app) |
+| `minimize_to_tray` | `false` | Si es `true`, minimizar (`_`) también oculta la ventana en la bandeja |
 | `auto_paste` | `false` | En modo dictado, inserta el texto en la ventana activa (`xdotool`) |
 | `insert_method` | `clipboard` | `clipboard` (`Ctrl+V`) o `type` (tecleado) |
 | `keep_history` | `true` | Guarda los dictados en `~/.local/share/dictado/historial.jsonl` (600) |
@@ -225,7 +231,7 @@ Teclado → Atajos).
 ```bash
 PY=~/proyectos/dictado-mint/.venv/bin/python
 APP=~/proyectos/dictado-mint/dictado.py
-$PY $APP --version                         # muestra la versión (DictaSTT 0.2.0)
+$PY $APP --version                         # muestra la versión (DictaSTT 0.3.0)
 $PY $APP --minimized                       # inicia oculta en la bandeja del sistema
 $PY $APP --toggle --mode transcribe        # graba/para forzando modo solo texto
 $PY $APP --toggle --mode answer            # graba/para forzando modo responder

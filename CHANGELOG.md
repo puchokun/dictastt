@@ -3,6 +3,25 @@
 Todos los cambios notables de **DictaSTT** se documentan en este archivo.
 Este proyecto sigue [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-30
+
+Tercera versión con conversación moderna en tarjetas, HUD de 3 modos con ocultación en pantalla completa, doble clic configurable en la bandeja, comportamiento de cierre/minimizado de app en segundo plano y corrección del bloqueo al restaurar.
+
+### Añadido
+- **Vista de conversación moderna con tarjetas** (`dictado_app/chat_view.py`): burbujas diferenciadas por rol (`Tú`, `DictaSTT`, `Pulido`, `Home Assistant`), hora por mensaje, metadatos de respuesta, streaming en vivo, banners discretos (bienvenida, avisos y errores), auto-scroll inteligente y botón **Copiar** con icono y feedback visual (`Copiado`).
+- **Visibilidad del HUD en 3 modos (`hud_mode`)**: `active` (*Solo al dictar y transcribir*, por defecto), `always` (*Siempre visible*) o `never` (*Nunca*), con migración automática desde `hud_enabled`/`hud_always_visible`, selector único en Configuración y submenú/menú contextual en bandeja y HUD.
+- **Ocultación automática del HUD en pantalla completa**: opción `hud_hide_fullscreen` (activa por defecto en modo `always`) y detector `X11FullscreenDetector` por monitor y escritorio en `dictado_app/desktop.py`.
+- **Doble clic configurable en el icono de la bandeja (`tray_double_click_action`)**: soporta `show` (*Mostrar / restaurar ventana*, por defecto), `toggle` (*Escuchar / parar grabación*), `cycle_hud` (*Cambiar modo del HUD*) o `none` (*Abrir menú*). Usa `XApp.StatusIcon` nativo en Cinnamon/MATE/Xfce (`DoubleClickTracker`) con respaldo a `AyatanaAppIndicator3` (clic central) y `Gtk.StatusIcon`.
+- **Comportamiento configurable al cerrar y minimizar**: `close_action` (`tray` por defecto, `ask`, `quit`), `minimize_to_tray` (`false` por defecto) y atajo `Ctrl+Q` para salir.
+
+### Cambiado
+- **Pestaña *Escritorio y HUD* reorganizada** en tres tarjetas: *Indicador flotante (HUD)*, *Ventana y bandeja* y *Avisos*.
+- **Cierre más limpio**: *Bandeja → Salir* y `Ctrl+Q` cierran la app directamente y solo piden confirmación si hay una grabación en curso.
+- Traducciones ampliadas con paridad completa en `locales/es.json` y `locales/en.json`, y suite ampliada a 67 tests unitarios.
+
+### Corregido
+- **Bloqueo intermitente al minimizar/restaurar la ventana en GTK3/X11/Cinnamon**: filtro estricto por `changed_mask & ICONIFIED` y `WITHDRAWN`, ventana de gracia al restaurar, retorno `False` en `on_window_state`, limpieza de `iconify_initially` al ocultar (`deiconify()` tras `hide()`) y desiconificación/activación fiable en `show()` y `_ensure_foreground()`.
+
 ## [0.2.0] - 2026-12-29
 
 Segunda versión con HUD flotante, rediseño de la ventana principal y Configuración, Home Assistant opcional y gestión de RAM de Whisper local.
