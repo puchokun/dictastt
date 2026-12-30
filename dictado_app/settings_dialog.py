@@ -636,15 +636,20 @@ def open_settings_dialog(app, Gtk, GLib):
     page_desk = _make_page(Gtk, stack, "desktop", i18n.t("settings.tab.desktop_hud"))
 
     card_hud = page_desk["add_card"](i18n.t("settings.card.hud"))
-    _r, sw_hud = card_hud["add_switch"](
-        i18n.t("settings.hud_enabled"),
-        app.cfg.get("hud_enabled", True),
-        i18n.t("settings.hud_enabled.tip"),
+    _r, c_hud_mode = card_hud["add_combo"](
+        i18n.t("settings.hud_mode"),
+        [
+            ("active", i18n.t("settings.hud_mode.active")),
+            ("always", i18n.t("settings.hud_mode.always")),
+            ("never", i18n.t("settings.hud_mode.never")),
+        ],
+        config.hud_mode(app.cfg),
+        i18n.t("settings.hud_mode.tip"),
     )
-    row_hud_always, sw_hud_always = card_hud["add_switch"](
-        i18n.t("settings.hud_always_visible"),
-        app.cfg.get("hud_always_visible", False),
-        i18n.t("settings.hud_always_visible.tip"),
+    row_hud_hide_fs, sw_hud_hide_fs = card_hud["add_switch"](
+        i18n.t("settings.hud_hide_fullscreen"),
+        app.cfg.get("hud_hide_fullscreen", True),
+        i18n.t("settings.hud_hide_fullscreen.tip"),
     )
     row_hud_pos, c_hud_pos = card_hud["add_combo"](
         i18n.t("settings.hud_position"),
@@ -652,18 +657,36 @@ def open_settings_dialog(app, Gtk, GLib):
         app.cfg.get("hud_position", "bottom-center"),
     )
 
-    card_win = page_desk["add_card"](i18n.t("settings.card.window_alerts"))
+    card_win = page_desk["add_card"](i18n.t("settings.card.window_tray"))
     _r, sw_start_min = card_win["add_switch"](
         i18n.t("settings.start_minimized"),
         app.cfg.get("start_minimized", False),
         i18n.t("settings.start_minimized.tip"),
     )
-    _r, sw_sound = card_win["add_switch"](
+    _r, c_tray_dblclick = card_win["add_combo"](
+        i18n.t("settings.tray_double_click"),
+        [(a, i18n.t(f"settings.tray_double_click.{a}")) for a in config.TRAY_DOUBLE_CLICK_ACTIONS],
+        config.tray_double_click_action(app.cfg),
+        i18n.t("settings.tray_double_click.tip"),
+    )
+    _r, c_close_action = card_win["add_combo"](
+        i18n.t("settings.close_action"),
+        [(a, i18n.t(f"settings.close_action.{a}")) for a in config.CLOSE_ACTIONS],
+        config.close_action(app.cfg),
+        i18n.t("settings.close_action.tip"),
+    )
+    _r, sw_min_to_tray = card_win["add_switch"](
+        i18n.t("settings.minimize_to_tray"),
+        config.minimize_to_tray(app.cfg),
+        i18n.t("settings.minimize_to_tray.tip"),
+    )
+    card_alerts = page_desk["add_card"](i18n.t("settings.card.alerts"))
+    _r, sw_sound = card_alerts["add_switch"](
         i18n.t("settings.feedback_sound"),
         app.cfg.get("feedback_sound", True),
         i18n.t("settings.feedback_sound.tip"),
     )
-    _r, sw_notify = card_win["add_switch"](
+    _r, sw_notify = card_alerts["add_switch"](
         i18n.t("settings.feedback_notify"),
         app.cfg.get("feedback_notify", True),
         i18n.t("settings.feedback_notify.tip"),
@@ -780,13 +803,13 @@ def open_settings_dialog(app, Gtk, GLib):
         row_searxng_url.set_visible(web_id == "searxng")
         row_searxng_test.set_visible(web_id == "searxng")
 
-        hud_on = sw_hud.get_active()
-        row_hud_always.set_visible(hud_on)
-        row_hud_pos.set_visible(hud_on)
+        hud_m = c_hud_mode.get_active_id() or "active"
+        row_hud_hide_fs.set_visible(hud_m == "always")
+        row_hud_pos.set_visible(hud_m != "never")
 
-    for sw in (sw_ha_enabled, sw_paste, sw_vad, sw_ptt, sw_hud):
+    for sw in (sw_ha_enabled, sw_paste, sw_vad, sw_ptt):
         sw.connect("notify::active", _update_visibility)
-    for combo in (c_stt, c_whisper_cache, c_tts, c_web_backend):
+    for combo in (c_stt, c_whisper_cache, c_tts, c_web_backend, c_hud_mode):
         combo.connect("changed", _update_visibility)
 
     # ── Acciones asíncronas (protegidas contra widgets destruidos) ─────
@@ -1031,6 +1054,7 @@ def open_settings_dialog(app, Gtk, GLib):
                 accion = "answer"
             p_buf = tv_system_prompt.get_buffer()
             sys_prompt = p_buf.get_text(p_buf.get_start_iter(), p_buf.get_end_iter(), False).strip()
+            hud_m = c_hud_mode.get_active_id() or "active"
             new_cfg = {
                 "ui_language": c_ui_lang.get_active_id() or "auto",
                 "language": e_lang.get_text().strip(),
@@ -1057,10 +1081,17 @@ def open_settings_dialog(app, Gtk, GLib):
                 "web_search_results": max(1, int(sp_web_results.get_value_as_int())),
                 "feedback_sound": sw_sound.get_active(),
                 "feedback_notify": sw_notify.get_active(),
-                "hud_enabled": sw_hud.get_active(),
-                "hud_always_visible": sw_hud_always.get_active(),
+                "hud_mode": hud_m,
+                "hud_enabled": hud_m != "never",
+                "hud_always_visible": hud_m == "always",
+                "hud_hide_fullscreen": sw_hud_hide_fs.get_active(),
                 "hud_position": c_hud_pos.get_active_id() or "bottom-center",
                 "start_minimized": sw_start_min.get_active(),
+                "tray_double_click_action": (
+                    c_tray_dblclick.get_active_id() or config.DEFAULTS["tray_double_click_action"]
+                ),
+                "close_action": c_close_action.get_active_id() or config.DEFAULTS["close_action"],
+                "minimize_to_tray": sw_min_to_tray.get_active(),
                 "auto_paste": sw_paste.get_active(),
                 "insert_method": c_insert.get_active_id() or "clipboard",
                 "keep_history": sw_history.get_active(),
@@ -1088,11 +1119,8 @@ def open_settings_dialog(app, Gtk, GLib):
                 return
 
         old_ptt = (bool(app.cfg.get("ptt_enabled", False)), app.cfg.get("ptt_key", "Scroll_Lock"))
-        old_hud = (
-            bool(app.cfg.get("hud_enabled", True)),
-            bool(app.cfg.get("hud_always_visible", False)),
-            app.cfg.get("hud_position", "bottom-center"),
-        )
+        old_hud_mode = config.hud_mode(app.cfg)
+        old_hud_pos = app.cfg.get("hud_position", "bottom-center")
         old_whisper_model = app.cfg.get("whisper_model", config.DEFAULTS["whisper_model"])
         old_ui_lang = app.cfg.get("ui_language", "auto")
 
@@ -1113,14 +1141,13 @@ def open_settings_dialog(app, Gtk, GLib):
         app._apply_i18n()
         if (bool(new_cfg["ptt_enabled"]), new_cfg["ptt_key"]) != old_ptt:
             app._restart_ptt()
-        app.hud.apply_config(
-            preview=(
-                bool(new_cfg["hud_enabled"]),
-                bool(new_cfg["hud_always_visible"]),
-                new_cfg["hud_position"],
-            ) != old_hud
+        want_preview = (
+            hud_m == "active"
+            and (old_hud_mode == "never" or new_cfg["hud_position"] != old_hud_pos)
         )
+        app.hud.apply_config(preview=want_preview)
         app._sync_hud_tray()
+        app._sync_tray_click_mode()
 
         app.status.set_text(i18n.t("settings.saved_keys" if updates else "settings.saved"))
 
