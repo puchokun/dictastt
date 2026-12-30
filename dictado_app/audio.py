@@ -143,7 +143,28 @@ def cleanup_audio(path, cfg):
 
 def preserve_recording(path, cfg):
     """Promueve una captura válida a ultima-grabacion.wav sin perder la anterior antes de tiempo."""
-    if hasattr(path, "shape") or not cfg.get("keep_recording", False):
+    if not cfg.get("keep_recording", False):
+        return path
+    if hasattr(path, "shape"):
+        if len(path) == 0:
+            return path
+        tmp = None
+        try:
+            config.ensure_private_dir(config.STATE_DIR)
+            destino = config.STATE_DIR / "ultima-grabacion.wav"
+            tmp = config.STATE_DIR / f".ultima-grabacion-{uuid.uuid4().hex}.tmp"
+            data = audio_a_wav(path)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            tmp.replace(destino)
+            config.secure_file(destino)
+        except (OSError, TypeError, ValueError):
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return path
     try:
         origen = Path(path)
@@ -283,6 +304,9 @@ def list_audio_sources():
 
 # ───────────────────────────── grabadores ─────────────────────────────
 
+PARECORD_LATENCY_MS = 40
+
+
 class RecorderVAD:
     """Graba en crudo y corta sola cuando dejas de hablar.
 
@@ -311,8 +335,9 @@ class RecorderVAD:
     def _abrir_mic(self):
         source = (self.cfg.get("audio_source") or "").strip()
         if shutil.which("parecord"):
-            cmd = ["parecord", f"--device={source or '@DEFAULT_SOURCE@'}", "--raw", "--format=s16le",
-                   "--rate=16000", "--channels=1"]
+            cmd = ["parecord", f"--device={source or '@DEFAULT_SOURCE@'}",
+                   f"--latency-msec={PARECORD_LATENCY_MS}",
+                   "--raw", "--format=s16le", "--rate=16000", "--channels=1"]
         elif shutil.which("ffmpeg"):
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "pulse",
                    "-i", source or "default",
@@ -426,8 +451,9 @@ class Recorder:
 
     def start(self):
         if shutil.which("parecord"):
-            cmd = ["parecord", f"--device={self.source or '@DEFAULT_SOURCE@'}", "--format=s16le",
-                   "--rate=16000", "--channels=1", "--file-format=wav", str(self.out)]
+            cmd = ["parecord", f"--device={self.source or '@DEFAULT_SOURCE@'}",
+                   f"--latency-msec={PARECORD_LATENCY_MS}",
+                   "--format=s16le", "--rate=16000", "--channels=1", "--file-format=wav", str(self.out)]
         elif shutil.which("ffmpeg"):
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "pulse",
                    "-i", self.source or "default", "-ar", "16000", "-ac", "1", str(self.out)]
