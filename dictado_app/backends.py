@@ -1,11 +1,13 @@
 """Backends de STT, LLM, pulido de texto y Home Assistant (Python puro)."""
 
 import base64
+import ctypes
 from datetime import datetime
 import gc
 import json
 import os
 import re
+import sys
 import threading
 import time
 import unicodedata
@@ -37,10 +39,145 @@ def _http_json(url, payload, headers, timeout=60):
 # ───────────────────────────── transcripción ─────────────────────────────
 
 _whisper_models = {}
+_whisper_model_meta = {}
 _whisper_lock = threading.Lock()
 _whisper_idle_timer = None
 _whisper_in_use = 0
 _whisper_gen = 0
+_cuda_libs_preloaded = False
+_CUDA_COMPUTE_PREFERENCE = ("float16", "int8_float16", "int8", "float32")
+_VENV_CUDA_LIB_ORDER = (
+    ("cublas", "libcublasLt.so.12"),
+    ("cublas", "libcublas.so.12"),
+    ("cudnn", "libcudnn.so.9"),
+    ("cudnn", "libcudnn_ops.so.9"),
+    ("cudnn", "libcudnn_cnn.so.9"),
+)
+
+
+def _venv_nvidia_lib_dirs():
+    """Localiza directorios nvidia/<pkg>/lib en site-packages activos (si existen)."""
+    candidates = []
+    seen = set()
+    roots = [Path(p) for p in sys.path if p]
+    prefix_lib = Path(sys.prefix) / "lib"
+    if prefix_lib.is_dir():
+        for sp in sorted(prefix_lib.glob("python*/site-packages")):
+            roots.append(sp)
+    for root in roots:
+        nvidia_dir = root / "nvidia"
+        if not nvidia_dir.is_dir():
+            continue
+        for pkg in ("cublas", "cudnn"):
+            lib_dir = nvidia_dir / pkg / "lib"
+            if lib_dir.is_dir():
+                resolved = str(lib_dir.resolve())
+                if resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append((pkg, lib_dir))
+    return candidates
+
+
+def _preload_venv_cuda_libs():
+    """Precarga libcublas/libcudnn instalados opcionalmente en el venv sin LD_LIBRARY_PATH."""
+    global _cuda_libs_preloaded
+    if _cuda_libs_preloaded:
+        return
+    _cuda_libs_preloaded = True
+    dirs_by_pkg = {}
+    for pkg, lib_dir in _venv_nvidia_lib_dirs():
+        dirs_by_pkg.setdefault(pkg, []).append(lib_dir)
+    for pkg, soname in _VENV_CUDA_LIB_ORDER:
+        for lib_dir in dirs_by_pkg.get(pkg, ()):
+            lib_path = lib_dir / soname
+            if lib_path.exists():
+                try:
+                    ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
+                    break
+                except OSError:
+                    continue
+
+
+def _can_load_shared_lib(soname):
+    """True si la librería compartida está disponible para el enlazador dinámico."""
+    try:
+        ctypes.CDLL(soname, mode=ctypes.RTLD_GLOBAL)
+        return True
+    except OSError:
+        return False
+
+
+def probe_whisper_cuda():
+    """Detecta soporte real de CUDA 12 + cuDNN 9 para faster-whisper (sin dependencias obligatorias)."""
+    _preload_venv_cuda_libs()
+    gpu_count = 0
+    ct2 = None
+    try:
+        import ctranslate2 as ct2
+        gpu_count = int(ct2.get_cuda_device_count() or 0)
+    except Exception:
+        gpu_count = 0
+
+    cublas_ok = False
+    cudnn_ok = False
+    compute_type = "float16"
+    missing = []
+
+    if gpu_count > 0:
+        cublas_ok = _can_load_shared_lib("libcublas.so.12")
+        cudnn_ok = (
+            _can_load_shared_lib("libcudnn_ops.so.9")
+            and _can_load_shared_lib("libcudnn_cnn.so.9")
+        )
+        if not cublas_ok:
+            missing.append("cuBLAS 12")
+        if not cudnn_ok:
+            missing.append("cuDNN 9")
+        try:
+            supported = set(ct2.get_supported_compute_types("cuda"))
+            for candidate in _CUDA_COMPUTE_PREFERENCE:
+                if candidate in supported:
+                    compute_type = candidate
+                    break
+        except Exception:
+            compute_type = "float16"
+
+    return {
+        "gpu_count": gpu_count,
+        "cublas_ok": cublas_ok,
+        "cudnn_ok": cudnn_ok,
+        "compute_type": compute_type,
+        "available": bool(gpu_count > 0 and cublas_ok and cudnn_ok),
+        "missing": missing,
+    }
+
+
+def resolve_whisper_device(cfg, probe=None):
+    """Resuelve (device, compute_type, error_msg) según whisper_device y hardware disponible."""
+    requested = config.whisper_device(cfg)
+    if requested == "cpu":
+        return "cpu", "int8", None
+
+    info = probe if probe is not None else probe_whisper_cuda()
+    if info.get("available"):
+        return "cuda", info.get("compute_type") or "float16", None
+
+    if requested == "auto":
+        return "cpu", "int8", None
+
+    if int(info.get("gpu_count") or 0) <= 0:
+        err = (
+            "No se detectó una GPU NVIDIA compatible con CUDA. "
+            "Cambia 'Dispositivo Whisper' a Automático o CPU."
+        )
+    else:
+        missing = ", ".join(info.get("missing") or ("cuDNN 9",))
+        err = (
+            f"GPU NVIDIA detectada pero falta {missing} para ejecutar faster-whisper en CUDA. "
+            "Instálalo opcionalmente (.venv/bin/pip install nvidia-cudnn-cu12 nvidia-cublas-cu12) "
+            "o cambia 'Dispositivo Whisper' a Automático o CPU."
+        )
+    return "cuda", info.get("compute_type") or "float16", err
 
 
 def _cancel_whisper_timer_locked():
@@ -64,6 +201,7 @@ def unload_whisper_models(force=False):
         if not _whisper_models:
             return False
         _whisper_models.clear()
+        _whisper_model_meta.clear()
         _whisper_gen += 1
     gc.collect()
     return True
@@ -87,6 +225,7 @@ def _schedule_whisper_idle_locked(minutes):
             _whisper_idle_timer = None
             if _whisper_gen == gen and _whisper_in_use == 0 and _whisper_models:
                 _whisper_models.clear()
+                _whisper_model_meta.clear()
                 _whisper_gen += 1
                 cleared = True
         if cleared:
@@ -104,35 +243,35 @@ def configure_whisper_idle_unload(minutes):
         _schedule_whisper_idle_locked(minutes)
 
 
-def transcribe_local(path, cfg):
-    """faster-whisper local, CPU int8. La primera vez descarga el modelo de Hugging Face."""
+def _run_whisper_once(WhisperModel, name, path, lang, cache_mode, idle_mins, device, compute_type):
+    """Carga (o reutiliza) WhisperModel para (name, device, compute_type) y transcribe."""
     global _whisper_in_use, _whisper_gen
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        raise RuntimeError("Falta faster-whisper: instálalo en el venv (.venv/bin/pip install faster-whisper)")
-    name = cfg["whisper_model"]
-    cache_mode = cfg.get("whisper_cache_mode", "keep")
-    if cache_mode not in ("keep", "idle", "unload"):
-        cache_mode = "keep"
-    idle_mins = cfg.get("whisper_idle_minutes", 5)
-
+    meta = (device, compute_type)
     evicted = False
     model = None
     with _whisper_lock:
         _cancel_whisper_timer_locked()
         _whisper_in_use += 1
         try:
-            model = None if cache_mode == "unload" else _whisper_models.get(name)
-            if model is None:
+            if (cache_mode != "unload"
+                    and name in _whisper_models
+                    and _whisper_model_meta.get(name) == meta):
+                model = _whisper_models[name]
+            else:
                 if _whisper_models:
                     _whisper_models.clear()
+                    _whisper_model_meta.clear()
                     _whisper_gen += 1
                     evicted = True
-                model = WhisperModel(name, device="cpu", compute_type="int8",
-                                     download_root=str(config.CACHE_DIR / "models"))
+                model = WhisperModel(
+                    name,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=str(config.CACHE_DIR / "models"),
+                )
                 if cache_mode != "unload":
                     _whisper_models[name] = model
+                    _whisper_model_meta[name] = meta
                     _whisper_gen += 1
         except Exception:
             _whisper_in_use -= 1
@@ -145,7 +284,6 @@ def transcribe_local(path, cfg):
 
     should_gc = False
     try:
-        lang = cfg.get("language") or None
         fuente = path if hasattr(path, "shape") else str(path)   # acepta numpy o ruta
         segments, _info = model.transcribe(
             fuente,
@@ -162,12 +300,54 @@ def transcribe_local(path, cfg):
             if cache_mode == "unload":
                 if _whisper_in_use == 0:
                     _whisper_models.clear()
+                    _whisper_model_meta.clear()
                     _whisper_gen += 1
                 should_gc = True
             elif cache_mode == "idle" and _whisper_in_use == 0 and _whisper_models:
                 _schedule_whisper_idle_locked(idle_mins)
         if should_gc:
             gc.collect()
+
+
+def transcribe_local(path, cfg):
+    """faster-whisper local (CPU int8 o GPU CUDA opcional). Descarga de Hugging Face la primera vez."""
+    global _whisper_gen
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise RuntimeError("Falta faster-whisper: instálalo en el venv (.venv/bin/pip install faster-whisper)")
+    name = cfg["whisper_model"]
+    cache_mode = cfg.get("whisper_cache_mode", "keep")
+    if cache_mode not in ("keep", "idle", "unload"):
+        cache_mode = "keep"
+    idle_mins = cfg.get("whisper_idle_minutes", 5)
+    lang = cfg.get("language") or None
+
+    requested = config.whisper_device(cfg)
+    device, compute_type, cuda_err = resolve_whisper_device(cfg)
+    if requested == "cuda" and cuda_err:
+        raise RuntimeError(cuda_err)
+
+    try:
+        return _run_whisper_once(
+            WhisperModel, name, path, lang, cache_mode, idle_mins, device, compute_type
+        )
+    except Exception as exc:
+        if requested == "auto" and device == "cuda":
+            print(
+                f"[dictado] CUDA falló en Whisper ({exc}); usando CPU (int8) como respaldo",
+                file=sys.stderr,
+            )
+            with _whisper_lock:
+                if _whisper_model_meta.get(name, (None, None))[0] == "cuda":
+                    _whisper_models.pop(name, None)
+                    _whisper_model_meta.pop(name, None)
+                    _whisper_gen += 1
+            gc.collect()
+            return _run_whisper_once(
+                WhisperModel, name, path, lang, cache_mode, idle_mins, "cpu", "int8"
+            )
+        raise
 
 
 def transcribe_openrouter(path, cfg, keys):
