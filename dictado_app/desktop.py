@@ -211,6 +211,129 @@ def generar_icono(estado):
         return None
 
 
+# ───────────────────────────── detección de pantalla completa (X11) ─────────────────────────────
+
+def rects_overlap_monitor(win_rect, monitor_rect):
+    """True si la ventana cubre al menos el 50 % del monitor indicado."""
+    wx, wy, ww, wh = win_rect
+    mx, my, mw, mh = monitor_rect
+    if ww <= 0 or wh <= 0 or mw <= 0 or mh <= 0:
+        return False
+    ix = min(wx + ww, mx + mw) - max(wx, mx)
+    iy = min(wy + wh, my + mh) - max(wy, my)
+    return ix > 0 and iy > 0 and (ix * iy) >= 0.5 * (mw * mh)
+
+
+class X11FullscreenDetector:
+    """Detecta ventanas visibles a pantalla completa por monitor usando python-xlib."""
+
+    def __init__(self):
+        self._display = None
+        self._root = None
+        self._atoms = {}
+        self._x_is_viewable = 2
+
+    def _ensure_display(self):
+        if self._display is not None:
+            return self._display
+        try:
+            from Xlib import X, display as xdisplay
+            dpy = xdisplay.Display()
+            root = dpy.screen().root
+            self._x_is_viewable = X.IsViewable
+            self._atoms = {
+                name: dpy.intern_atom(name)
+                for name in (
+                    "_NET_CLIENT_LIST_STACKING",
+                    "_NET_ACTIVE_WINDOW",
+                    "_NET_CURRENT_DESKTOP",
+                    "_NET_WM_DESKTOP",
+                    "_NET_WM_STATE",
+                    "_NET_WM_STATE_FULLSCREEN",
+                    "_NET_WM_STATE_HIDDEN",
+                )
+            }
+            self._display = dpy
+            self._root = root
+            return dpy
+        except Exception:
+            self.close()
+            return None
+
+    @staticmethod
+    def _get_prop_values(win, atom):
+        prop = win.get_full_property(atom, 0)
+        if prop is None or prop.value is None:
+            return ()
+        return tuple(prop.value)
+
+    def has_fullscreen_on_monitor(self, monitor_rect, exclude_xids=()):
+        """True si hay una ventana a pantalla completa visible en monitor_rect."""
+        if not monitor_rect:
+            return False
+        dpy = self._ensure_display()
+        if dpy is None:
+            return False
+        root = self._root
+        atoms = self._atoms
+        excluded = {int(x) for x in exclude_xids if x}
+        try:
+            desk_vals = self._get_prop_values(root, atoms["_NET_CURRENT_DESKTOP"])
+            current_desktop = int(desk_vals[0]) if desk_vals else None
+
+            wids = self._get_prop_values(root, atoms["_NET_CLIENT_LIST_STACKING"])
+            if not wids:
+                wids = self._get_prop_values(root, atoms["_NET_ACTIVE_WINDOW"])
+
+            fs_atom = atoms["_NET_WM_STATE_FULLSCREEN"]
+            hidden_atom = atoms["_NET_WM_STATE_HIDDEN"]
+            state_atom = atoms["_NET_WM_STATE"]
+            wm_desk_atom = atoms["_NET_WM_DESKTOP"]
+
+            for raw_wid in wids:
+                wid = int(raw_wid)
+                if wid <= 0 or wid in excluded:
+                    continue
+                try:
+                    win = dpy.create_resource_object("window", wid)
+                    if win.get_attributes().map_state != self._x_is_viewable:
+                        continue
+                    states = self._get_prop_values(win, state_atom)
+                    if fs_atom not in states or hidden_atom in states:
+                        continue
+                    win_desk_vals = self._get_prop_values(win, wm_desk_atom)
+                    win_desktop = int(win_desk_vals[0]) if win_desk_vals else None
+                    if (current_desktop is not None
+                            and win_desktop is not None
+                            and win_desktop not in (current_desktop, 0xFFFFFFFF, -1)):
+                        continue
+                    coords = root.translate_coords(win, 0, 0)
+                    if not coords.same_screen:
+                        continue
+                    geo = win.get_geometry()
+                    if rects_overlap_monitor(
+                        (coords.x, coords.y, geo.width, geo.height), monitor_rect
+                    ):
+                        return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            self.close()
+            return False
+
+    def close(self):
+        dpy = self._display
+        self._display = None
+        self._root = None
+        self._atoms = {}
+        if dpy is not None:
+            try:
+                dpy.close()
+            except Exception:
+                pass
+
+
 # ───────────────────────────── manos libres (pulsar y mantener) ─────────────────────────────
 
 PTT_KEYS = {                       # keycodes de X11 comprobados con xmodmap -pk

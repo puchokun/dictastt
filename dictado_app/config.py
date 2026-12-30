@@ -21,6 +21,9 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 SOCK = RUNTIME_DIR / f"dictado-{getattr(os, 'getuid', lambda: 0)()}.sock"
 LOCK_FILE = RUNTIME_DIR / f"dictado-{getattr(os, 'getuid', lambda: 0)()}.lock"
 HISTORY_FILE = STATE_DIR / "historial.jsonl"
+HUD_MODES = ("always", "active", "never")
+TRAY_DOUBLE_CLICK_ACTIONS = ("show", "toggle", "cycle_hud", "none")
+CLOSE_ACTIONS = ("tray", "ask", "quit")
 
 _LEGACY_SYSTEM_PROMPT = (
     "Eres un asistente breve y directo. Respondes en español a lo que el usuario te dicta. "
@@ -67,14 +70,19 @@ DEFAULTS = {
     "feedback_sound": True,              # pitido al empezar/parar de grabar
     "feedback_notify": True,             # notificación de escritorio con el estado
     "feedback_notify_ms": 1200,          # cuánto duran los avisos (ms)
+    "hud_mode": "active",                # always | active | never
     "hud_enabled": True,                 # pastilla flotante discreta con el estado
     "hud_position": "bottom-center",     # bottom-center | top-center | top-right | bottom-right | custom
     "hud_always_visible": False,         # dejar pastilla compacta visible en reposo
+    "hud_hide_fullscreen": True,         # ocultar HUD en reposo si hay pantalla completa en ese monitor
     "hud_x": None,                       # coordenada X personalizada al arrastrar el HUD
     "hud_y": None,                       # coordenada Y personalizada al arrastrar el HUD
     "hud_anchor": "left",                # left | right (anclaje horizontal al expandir/contraer)
     "hud_right_x": None,                 # borde derecho guardado cuando hud_anchor == "right"
     "start_minimized": False,            # iniciar oculta en la bandeja sin abrir la ventana principal
+    "tray_double_click_action": "show",  # show | toggle | cycle_hud | none
+    "close_action": "tray",              # tray | ask | quit (al pulsar X de la ventana)
+    "minimize_to_tray": False,           # ocultar a la bandeja al minimizar (_)
     "auto_paste": False,                 # pega el texto en la ventana con el foco (necesita xdotool)
     "insert_method": "clipboard",        # clipboard (Ctrl+V) | type (xdotool type)
     "keep_recording": False,             # guardar el WAV de la última grabación
@@ -139,6 +147,19 @@ def load_config():
                     (guardado.get("ha_url") or "").strip()
                     or guardado.get("action") == "homeassistant"
                 )
+            if guardado.get("hud_mode") in HUD_MODES:
+                set_hud_mode(guardado, guardado["hud_mode"])
+            else:
+                derived = (
+                    "never"
+                    if not guardado.get("hud_enabled", DEFAULTS["hud_enabled"])
+                    else (
+                        "always"
+                        if guardado.get("hud_always_visible", DEFAULTS["hud_always_visible"])
+                        else "active"
+                    )
+                )
+                set_hud_mode(guardado, derived)
             cfg.update(guardado)
         except Exception as e:  # config rota: seguimos con defaults
             print(f"[dictado] config.json ilegible ({e}); uso valores por defecto", file=sys.stderr)
@@ -179,6 +200,56 @@ def available_modes(cfg):
     if ha_enabled(cfg):
         return ("answer", "transcribe", "homeassistant")
     return ("answer", "transcribe")
+
+
+def hud_mode(cfg):
+    """Modo de visibilidad del HUD: 'always', 'active' (solo al dictar/transcribir) o 'never'."""
+    m = cfg.get("hud_mode")
+    if m in HUD_MODES:
+        return m
+    if not cfg.get("hud_enabled", True):
+        return "never"
+    return "always" if cfg.get("hud_always_visible", False) else "active"
+
+
+def set_hud_mode(cfg, mode_value):
+    """Actualiza hud_mode y mantiene sincronizadas hud_enabled y hud_always_visible."""
+    m = mode_value if mode_value in HUD_MODES else "active"
+    cfg["hud_mode"] = m
+    cfg["hud_enabled"] = m != "never"
+    cfg["hud_always_visible"] = m == "always"
+    return m
+
+
+def next_hud_mode(current):
+    """Cicla el modo del HUD: active -> always -> never -> active."""
+    order = ("active", "always", "never")
+    try:
+        idx = order.index(current)
+    except ValueError:
+        return "active"
+    return order[(idx + 1) % len(order)]
+
+
+def tray_double_click_action(cfg):
+    """Acción configurada al hacer doble clic en el icono de la bandeja."""
+    action = cfg.get("tray_double_click_action")
+    if action in TRAY_DOUBLE_CLICK_ACTIONS:
+        return action
+    return DEFAULTS["tray_double_click_action"]
+
+
+def close_action(cfg):
+    """Qué hacer al pulsar la X de la ventana: tray | ask | quit."""
+    action = cfg.get("close_action")
+    if action in CLOSE_ACTIONS:
+        return action
+    return DEFAULTS["close_action"]
+
+
+def minimize_to_tray(cfg):
+    """True si minimizar (_) debe ocultar la ventana a la bandeja."""
+    return bool(cfg.get("minimize_to_tray", DEFAULTS["minimize_to_tray"]))
 
 
 def needs_llm(cfg):
