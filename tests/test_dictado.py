@@ -144,6 +144,24 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(capture.exists())
             self.assertEqual(stat.S_IMODE(previous.stat().st_mode), 0o600)
 
+    def test_preserve_recording_saves_vad_numpy_array_privately(self):
+        import numpy as np
+
+        audio = np.zeros(1600, dtype=np.float32)
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            target = state / "ultima-grabacion.wav"
+            with patch.object(app_config, "STATE_DIR", state):
+                res_off = dictado.preserve_recording(audio, {"keep_recording": False})
+                self.assertIs(res_off, audio)
+                self.assertFalse(target.exists())
+
+                res_on = dictado.preserve_recording(audio, {"keep_recording": True})
+            self.assertIs(res_on, audio)
+            self.assertTrue(target.exists())
+            self.assertGreater(target.stat().st_size, 44)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
 
 class BackendTests(unittest.TestCase):
     def test_classify_openrouter_models_filters_by_modality(self):
@@ -398,6 +416,91 @@ class BackendTests(unittest.TestCase):
         finally:
             app_backends.unload_whisper_models(force=True)
 
+    def test_whisper_device_config_and_resolution(self):
+        self.assertEqual(dictado.DEFAULTS["whisper_device"], "auto")
+        self.assertEqual(dictado.whisper_device({}), "auto")
+        self.assertEqual(dictado.whisper_device({"whisper_device": "cpu"}), "cpu")
+        self.assertEqual(dictado.whisper_device({"whisper_device": "CUDA"}), "cuda")
+        self.assertEqual(dictado.whisper_device({"whisper_device": "rocm"}), "auto")
+
+        # CPU nunca consulta CUDA
+        with patch.object(app_backends, "probe_whisper_cuda", side_effect=AssertionError("no debe sondear CUDA")):
+            self.assertEqual(app_backends.resolve_whisper_device({"whisper_device": "cpu"}), ("cpu", "int8", None))
+
+        ready = {"gpu_count": 1, "cublas_ok": True, "cudnn_ok": True, "compute_type": "float16", "available": True, "missing": []}
+        missing_cudnn = {"gpu_count": 1, "cublas_ok": True, "cudnn_ok": False, "compute_type": "float16", "available": False, "missing": ["cuDNN 9"]}
+        no_gpu = {"gpu_count": 0, "cublas_ok": False, "cudnn_ok": False, "compute_type": "float16", "available": False, "missing": []}
+
+        self.assertEqual(app_backends.resolve_whisper_device({"whisper_device": "auto"}, probe=ready), ("cuda", "float16", None))
+        self.assertEqual(app_backends.resolve_whisper_device({"whisper_device": "auto"}, probe=missing_cudnn), ("cpu", "int8", None))
+        self.assertEqual(app_backends.resolve_whisper_device({"whisper_device": "auto"}, probe=no_gpu), ("cpu", "int8", None))
+
+        self.assertEqual(app_backends.resolve_whisper_device({"whisper_device": "cuda"}, probe=ready), ("cuda", "float16", None))
+        dev, _ctype, err = app_backends.resolve_whisper_device({"whisper_device": "cuda"}, probe=missing_cudnn)
+        self.assertEqual(dev, "cuda")
+        self.assertIn("cuDNN 9", err)
+        _dev, _ctype, err_no_gpu = app_backends.resolve_whisper_device({"whisper_device": "cuda"}, probe=no_gpu)
+        self.assertIn("GPU NVIDIA", err_no_gpu)
+
+    def test_transcribe_local_device_switching_and_cuda_fallback(self):
+        import io
+        import types
+        from contextlib import redirect_stderr
+
+        calls = []
+        fail_cuda_once = {"transcribe": False}
+
+        class FakeSeg:
+            text = "hola"
+
+        class FakeWhisperModel:
+            def __init__(self, name, device="cpu", compute_type="int8", **_kwargs):
+                self.name = name
+                self.device = device
+                self.compute_type = compute_type
+                calls.append(("init", name, device, compute_type))
+
+            def transcribe(self, *_args, **_kwargs):
+                calls.append(("transcribe", self.name, self.device, self.compute_type))
+                if self.device == "cuda" and fail_cuda_once["transcribe"]:
+                    fail_cuda_once["transcribe"] = False
+                    raise RuntimeError("CUDA out of memory")
+                return [FakeSeg()], None
+
+        fake_fw = types.SimpleNamespace(WhisperModel=FakeWhisperModel)
+        ready = {"gpu_count": 1, "cublas_ok": True, "cudnn_ok": True, "compute_type": "float16", "available": True, "missing": []}
+        missing_cudnn = {"gpu_count": 1, "cublas_ok": True, "cudnn_ok": False, "compute_type": "float16", "available": False, "missing": ["cuDNN 9"]}
+
+        try:
+            with patch.dict(sys.modules, {"faster_whisper": fake_fw}), \
+                    patch.object(app_backends, "probe_whisper_cuda", return_value=ready):
+                # auto con CUDA disponible usa cuda float16
+                app_backends.transcribe_local("a.wav", {"whisper_model": "large-v3-turbo", "whisper_device": "auto"})
+                self.assertEqual(calls[-2], ("init", "large-v3-turbo", "cuda", "float16"))
+
+                # cambiar a cpu expulsa el modelo CUDA y recarga en cpu int8
+                app_backends.transcribe_local("b.wav", {"whisper_model": "large-v3-turbo", "whisper_device": "cpu"})
+                self.assertEqual(calls[-2], ("init", "large-v3-turbo", "cpu", "int8"))
+                self.assertEqual(app_backends._whisper_model_meta["large-v3-turbo"], ("cpu", "int8"))
+
+                # si auto falla en tiempo de ejecución en CUDA (p. ej. OOM), cae a CPU sin romper
+                fail_cuda_once["transcribe"] = True
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    text = app_backends.transcribe_local("c.wav", {"whisper_model": "large-v3-turbo", "whisper_device": "auto"})
+                self.assertEqual(text, "hola")
+                self.assertEqual(calls[-2], ("init", "large-v3-turbo", "cpu", "int8"))
+                self.assertEqual(app_backends._whisper_model_meta["large-v3-turbo"], ("cpu", "int8"))
+                self.assertIn("CUDA", err_buf.getvalue())
+
+            with patch.dict(sys.modules, {"faster_whisper": fake_fw}), \
+                    patch.object(app_backends, "probe_whisper_cuda", return_value=missing_cudnn):
+                with self.assertRaises(RuntimeError) as ctx:
+                    app_backends.transcribe_local("d.wav", {"whisper_model": "large-v3-turbo", "whisper_device": "cuda"})
+                self.assertIn("cuDNN 9", str(ctx.exception))
+        finally:
+            app_backends.unload_whisper_models(force=True)
+
 
 class ProcessTests(unittest.TestCase):
     def test_gui_detection_includes_normal_start_and_excludes_one_shot_cli(self):
@@ -420,8 +523,8 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(app_config.ENTRY_SCRIPT.name, "dictado.py")
         self.assertTrue(app_config.ENTRY_SCRIPT.exists())
 
-    def test_version_is_0_3_0(self):
-        self.assertEqual(dictado_app.__version__, "0.3.0")
+    def test_version_is_0_3_1(self):
+        self.assertEqual(dictado_app.__version__, "0.3.1")
 
 
 class SocketTests(unittest.TestCase):
@@ -769,6 +872,19 @@ class AudioTests(unittest.TestCase):
                 rec.start()
             cmd = popen.call_args[0][0]
             self.assertIn("--device=alsa_input.usb-mic", cmd)
+            self.assertEqual(app_audio.PARECORD_LATENCY_MS, 40)
+            self.assertIn("--latency-msec=40", cmd)
+
+    def test_recorder_vad_uses_low_latency_parecord(self):
+        rec = dictado.RecorderVAD({"audio_source": "alsa_input.usb-mic"})
+        with patch.object(app_audio.shutil, "which",
+                          side_effect=lambda name: "/usr/bin/parecord" if name == "parecord" else None), \
+                patch.object(app_audio.subprocess, "Popen", return_value=object()) as popen:
+            rec._abrir_mic()
+        cmd = popen.call_args[0][0]
+        self.assertIn("--device=alsa_input.usb-mic", cmd)
+        self.assertIn("--latency-msec=40", cmd)
+        self.assertEqual(app_gui.STOP_TAIL_MS, 300)
 
     def test_speak_openrouter_cleans_up_temp_wav(self):
         created = []
@@ -1373,6 +1489,14 @@ class GuiTests(unittest.TestCase):
         # clear() resets pending click
         tracker.clear()
         self.assertFalse(tracker.register_click(1.90))
+
+    def test_should_use_xapp_tray_prefers_xapp_on_xapp_desktops_during_boot(self):
+        for desktop in ("", "ubuntu:GNOME", "KDE"):
+            self.assertTrue(app_gui.should_use_xapp_tray(True, desktop_env=desktop))
+        for desktop in ("X-Cinnamon", "cinnamon", "ubuntu:MATE", "XFCE", "X-Cinnamon:cinnamon2d"):
+            self.assertTrue(app_gui.should_use_xapp_tray(False, desktop_env=desktop))
+        for desktop in ("", "ubuntu:GNOME", "KDE", "Hyprland"):
+            self.assertFalse(app_gui.should_use_xapp_tray(False, desktop_env=desktop))
 
     def test_gtk_css_providers_parse_cleanly(self):
         import gi
