@@ -25,7 +25,7 @@ Ctrl+Alt+D → graba (micro) → Ctrl+Alt+D → transcribe → texto o respuesta
 dictado.py                  # Punto de entrada CLI y re-exportación compatible
 dictado-toggle              # Script lanzador para el atajo global
 dictado_app/
-  ├── __init__.py           # Versión de la aplicación (0.3.0)
+  ├── __init__.py           # Versión de la aplicación (0.3.1)
   ├── config.py             # Rutas, permisos 600/700, config.json y keys.env (multiplataforma)
   ├── i18n.py               # Catálogos de idioma en JSON con fallback a 'es' (multiplataforma)
   ├── history.py            # Diccionario de reemplazos e historial JSONL (multiplataforma)
@@ -40,7 +40,7 @@ locales/
   ├── es.json               # Interfaz en español
   └── en.json               # Interfaz en inglés
 tests/
-  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (67 tests)
+  └── test_dictado.py       # Tests unitarios sin micro, red ni claves (72 tests)
 ```
 
 Para añadir un nuevo idioma a la interfaz, basta con copiar [locales/en.json](locales/en.json) como
@@ -52,7 +52,7 @@ automáticamente en el selector **Idioma de la interfaz** (no requiere compilaci
 ### Requisitos y compatibilidad
 
 - **Distribuciones**: Linux Mint, Ubuntu, Debian y derivadas (Python 3.10+, GTK3, PulseAudio o PipeWire). En Fedora o Arch funciona instalando los paquetes equivalentes con `dnf` / `pacman`.
-- **Hardware**: cualquier CPU (no requiere GPU). La primera transcripción local descarga el modelo Whisper (~140 MB el `base`, ~460 MB el `small`).
+- **Hardware**: cualquier CPU (no requiere GPU). La primera transcripción local descarga el modelo Whisper (~140 MB el `base`, ~460 MB el `small`). Si tienes una GPU NVIDIA, puedes activar CUDA de forma opcional (ver más abajo).
 - **X11 vs Wayland**: en **X11** funciona al 100 %. En **Wayland**, grabación, Whisper, LLM, TTS, búsqueda web y portapapeles (`wl-copy`) funcionan bien, pero el auto-pegado (`xdotool`) y Manos libres (`python-xlib`) requieren X11.
 - **Otros escritorios**: `instalar-dictado.sh` registra automáticamente los atajos en **Cinnamon**; en GNOME, KDE o XFCE añade manualmente el comando `dictado-toggle` en los ajustes de teclado.
 
@@ -100,6 +100,24 @@ OPENROUTER_API_KEY=...
 Si Cinnamon no recarga los atajos en caliente: `Alt+F2` → `r` (o cierra y vuelve a abrir Ajustes →
 Teclado → Atajos).
 
+### Aceleración por GPU NVIDIA (opcional)
+
+No es necesaria y `requirements.txt` no descarga nada de NVIDIA para quien solo usa CPU. Si tienes
+una gráfica NVIDIA y quieres acelerar modelos grandes como `large-v3-turbo`, instala `cuDNN 9`
+(y `cuBLAS 12` si no tienes CUDA 12 en el sistema) de forma opcional dentro del entorno virtual:
+
+```bash
+# Si tu sistema ya tiene libcublas.so.12 (CUDA 12):
+.venv/bin/pip install nvidia-cudnn-cu12
+
+# Si tu sistema no tiene CUDA 12 instalado:
+.venv/bin/pip install nvidia-cudnn-cu12 nvidia-cublas-cu12
+```
+
+DictaSTT detecta las librerías automáticamente en modo **Automático** (sin configurar
+`LD_LIBRARY_PATH`). Desde **⚙ Configuración → Transcripción y voz → Dispositivo Whisper** puedes
+forzar **CPU** cuando quieras reservar la VRAM para un LLM local o un juego.
+
 ## Uso
 
 - **Ventana principal rediseñada**: cabecera limpia con 4 botones simbólicos agrupados (`Nuevo`, `Copiar`, `Historial`, `Configuración`), subtítulo con el motor STT activo en todo momento (`💻 STT local · small` o `☁️ STT OpenRouter · …`), **tarjetas de conversación modernas** diferenciadas por rol con hora, metadatos y streaming en vivo, selector segmentado de modo, chips rápidos etiquetados (`🔊 Voz`, botón contextual rojo `🔇` solo mientras habla, `🌐 Web`, `📋 Auto-copiar`), botón principal de grabación y barra inferior con indicador de estado y atajo.
@@ -136,7 +154,7 @@ Teclado → Atajos).
 - **Botón ⚙ Configuración** con **barra lateral en 6 secciones** (`Gtk.StackSidebar` + `Gtk.Stack`, no modal y protegido contra cambios accidentales con la rueda del ratón):
   - **General**: acción al dictar, interruptor para habilitar u ocultar **Home Assistant**, **idioma de la interfaz** (`auto`, `es`, `en`, con cambio en vivo), idioma del dictado (independiente de la UI), pulido de texto, historial local y guardar último audio.
   - **Audio y grabación**: selector de **micrófono** (`pactl`), **duración máxima** (`max_record_seconds`), **Silero VAD** y **Manos libres (PTT)**.
-  - **Transcripción y voz**: backend STT, modelo local Whisper, **gestión de RAM de Whisper local** (`keep` / `idle` / `unload` y minutos de espera), modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter (editable) y desplegable dinámico **Voz TTS (OpenRouter)**.
+  - **Transcripción y voz**: backend STT, modelo local Whisper, **Dispositivo Whisper** (`Automático` / `CPU` / `GPU CUDA`, con detección de librerías y tooltip informativo), **gestión de RAM/VRAM de Whisper local** (`keep` / `idle` / `unload` y minutos de espera), modelo STT OpenRouter (editable), TTS, modelo TTS OpenRouter (editable) y desplegable dinámico **Voz TTS (OpenRouter)**.
   - **IA y búsqueda**: selector editable del modelo LLM de OpenRouter con botón **Actualizar modelos** (descarga y cachea los catálogos LLM, STT y TTS + voces durante 24 h), **prompt del sistema**, **contexto (turnos anteriores)**, clave de OpenRouter (con botón mostrar/ocultar), prueba de clave y sección **Búsqueda web**.
   - **Escritorio y HUD**: organizado en tres tarjetas — **Indicador flotante (HUD)** (modo de visibilidad en 3 opciones, ocultar en pantalla completa, posición), **Ventana y bandeja** (iniciar minimizada, doble clic en bandeja, acción al cerrar `✕`, minimizar a la bandeja `_`) y **Avisos** (pitidos, notificaciones). Auto-pegado, método de inserción (`clipboard`/`type`) y acceso al **Diccionario…** están en *General*.
   - **Home Assistant** *(solo visible si está habilitado en General)*: URL, token de larga duración, selector de agente, **Buscar agentes** y **Probar frase en HA** (con salida visible en la misma sección).
@@ -159,6 +177,7 @@ Teclado → Atajos).
 | `stt_backend` | `local` | `local` (faster-whisper) o `openrouter` (`/api/v1/audio/transcriptions`) |
 | `audio_source` | `""` | Micrófono de `pactl` (vacío = por defecto del sistema) |
 | `whisper_model` | `small` | `tiny`/`base`/`small`/`medium`/`large-v3-turbo` (caché en `~/.cache/dictado/models`) |
+| `whisper_device` | `auto` | Dispositivo para Whisper local: `auto` (GPU CUDA si está lista), `cpu` (int8, sin VRAM) o `cuda` |
 | `whisper_cache_mode` | `keep` | RAM de Whisper local: `keep` (mantener), `idle` (liberar tras espera) o `unload` (liberar tras cada uso) |
 | `whisper_idle_minutes` | `5` | Minutos de inactividad antes de liberar Whisper cuando `whisper_cache_mode=idle` |
 | `language` | `es` | Idioma del dictado (independiente de `ui_language`) |
@@ -235,7 +254,7 @@ Teclado → Atajos).
 ```bash
 PY=~/proyectos/dictado-mint/.venv/bin/python
 APP=~/proyectos/dictado-mint/dictado.py
-$PY $APP --version                         # muestra la versión (DictaSTT 0.3.0)
+$PY $APP --version                         # muestra la versión (DictaSTT 0.3.1)
 $PY $APP --minimized                       # inicia oculta en la bandeja del sistema
 $PY $APP --toggle --mode transcribe        # graba/para forzando modo solo texto
 $PY $APP --toggle --mode answer            # graba/para forzando modo responder

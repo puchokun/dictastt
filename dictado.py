@@ -60,6 +60,8 @@ from dictado_app.backends import (  # noqa: F401
     load_cached_openrouter_models,
     polish_text,
     probe_openrouter,
+    probe_whisper_cuda,
+    resolve_whisper_device,
     transcribe,
     transcribe_local,
     transcribe_openrouter,
@@ -83,6 +85,7 @@ from dictado_app.config import (  # noqa: F401
     STATE_DIR,
     TRAY_DOUBLE_CLICK_ACTIONS,
     UA,
+    WHISPER_DEVICES,
     _a_float,
     answer_clipboard_text,
     close_action,
@@ -104,6 +107,7 @@ from dictado_app.config import (  # noqa: F401
     secure_storage,
     set_hud_mode,
     tray_double_click_action,
+    whisper_device,
 )
 from dictado_app.desktop import (  # noqa: F401
     COLORES_ESTADO,
@@ -208,6 +212,20 @@ def cmd_selftest(cfg, keys):
         try:
             import faster_whisper  # noqa
             check("faster-whisper", True)
+            cuda_info = probe_whisper_cuda()
+            dev, ctype, cuda_err = resolve_whisper_device(cfg, probe=cuda_info)
+            requested = whisper_device(cfg)
+            if requested == "cuda" and cuda_err:
+                check("Whisper dispositivo", False, cuda_err)
+            elif requested == "auto" and not cuda_info["available"] and cuda_info["gpu_count"] > 0:
+                missing = ", ".join(cuda_info["missing"])
+                check(
+                    "Whisper dispositivo",
+                    True,
+                    f"{dev} ({ctype}) · GPU NVIDIA detectada; falta opcional {missing}",
+                )
+            else:
+                check("Whisper dispositivo", True, f"{dev} ({ctype}) [config: {requested}]")
         except ImportError:
             check("faster-whisper", False, "instálalo en el venv")
     if cfg.get("vad_stop"):
