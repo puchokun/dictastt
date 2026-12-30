@@ -16,6 +16,7 @@ import dictado  # noqa: E402
 import dictado_app  # noqa: E402
 from dictado_app import audio as app_audio  # noqa: E402
 from dictado_app import backends as app_backends  # noqa: E402
+from dictado_app import chat_view as app_chat  # noqa: E402
 from dictado_app import config as app_config  # noqa: E402
 from dictado_app import desktop as app_desktop  # noqa: E402
 from dictado_app import gui as app_gui  # noqa: E402
@@ -419,8 +420,8 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(app_config.ENTRY_SCRIPT.name, "dictado.py")
         self.assertTrue(app_config.ENTRY_SCRIPT.exists())
 
-    def test_version_is_0_2_0(self):
-        self.assertEqual(dictado_app.__version__, "0.2.0")
+    def test_version_is_0_3_0(self):
+        self.assertEqual(dictado_app.__version__, "0.3.0")
 
 
 class SocketTests(unittest.TestCase):
@@ -574,6 +575,165 @@ class DesktopTests(unittest.TestCase):
                 fd3 = app_desktop.acquire_instance_lock()
                 self.assertIsNotNone(fd3)
                 app_desktop.release_instance_lock(fd3)
+
+    def test_rects_overlap_monitor_single_multi_and_edge_cases(self):
+        mon1 = (0, 0, 1920, 1080)
+        mon2 = (1920, 0, 1920, 1080)
+        # Fullscreen exact match on Monitor 2
+        self.assertTrue(app_desktop.rects_overlap_monitor(mon2, mon2))
+        self.assertFalse(app_desktop.rects_overlap_monitor(mon2, mon1))
+        # Spanning fullscreen across both monitors
+        spanning = (0, 0, 3840, 1080)
+        self.assertTrue(app_desktop.rects_overlap_monitor(spanning, mon1))
+        self.assertTrue(app_desktop.rects_overlap_monitor(spanning, mon2))
+        # 2 px overhang onto adjacent monitor should be ignored
+        overhang = (1918, 0, 1922, 1080)
+        self.assertFalse(app_desktop.rects_overlap_monitor(overhang, mon1))
+        self.assertTrue(app_desktop.rects_overlap_monitor(overhang, mon2))
+        # Small non-fullscreen window and zero-size rects
+        self.assertFalse(app_desktop.rects_overlap_monitor((100, 100, 800, 600), mon1))
+        self.assertFalse(app_desktop.rects_overlap_monitor((0, 0, 0, 1080), mon1))
+        self.assertFalse(app_desktop.rects_overlap_monitor(mon1, (0, 0, 1920, 0)))
+
+    def test_x11_fullscreen_detector_filters_monitor_workspace_hidden_and_self(self):
+        atoms = {
+            "_NET_CLIENT_LIST_STACKING": 1,
+            "_NET_ACTIVE_WINDOW": 2,
+            "_NET_CURRENT_DESKTOP": 3,
+            "_NET_WM_DESKTOP": 4,
+            "_NET_WM_STATE": 5,
+            "_NET_WM_STATE_FULLSCREEN": 6,
+            "_NET_WM_STATE_HIDDEN": 7,
+        }
+
+        class FakeProp:
+            def __init__(self, values):
+                self.value = values
+
+        class FakeCoords:
+            def __init__(self, x, y, same_screen=True):
+                self.x = x
+                self.y = y
+                self.same_screen = same_screen
+
+        class FakeGeo:
+            def __init__(self, width, height):
+                self.width = width
+                self.height = height
+
+        class FakeAttrs:
+            def __init__(self, map_state):
+                self.map_state = map_state
+
+        class FakeWindow:
+            def __init__(self, wid, props=None, map_state=2, x=0, y=0, w=1920, h=1080, same_screen=True):
+                self.id = wid
+                self._props = props or {}
+                self._map_state = map_state
+                self._x = x
+                self._y = y
+                self._w = w
+                self._h = h
+                self._same_screen = same_screen
+                self.translate_calls = []
+
+            def get_attributes(self):
+                return FakeAttrs(self._map_state)
+
+            def get_full_property(self, atom, _prop_type):
+                return FakeProp(self._props[atom]) if atom in self._props else None
+
+            def get_geometry(self):
+                return FakeGeo(self._w, self._h)
+
+            def translate_coords(self, src_window, x, y):
+                # Root receives src window and returns its absolute origin (x, y).
+                self.translate_calls.append((src_window.id, x, y))
+                return FakeCoords(src_window._x + x, src_window._y + y, src_window._same_screen)
+
+        class FakeDisplay:
+            def __init__(self, root_win, windows):
+                self.root = root_win
+                self.windows = windows
+
+            def create_resource_object(self, _kind, wid):
+                return self.windows[wid]
+
+            def close(self):
+                pass
+
+        mon1 = (0, 0, 1920, 1080)
+        mon2 = (1920, 0, 1920, 1080)
+
+        def make_detector(windows, current_desktop=0):
+            root = FakeWindow(
+                999,
+                props={
+                    atoms["_NET_CURRENT_DESKTOP"]: [current_desktop],
+                    atoms["_NET_CLIENT_LIST_STACKING"]: list(windows.keys()),
+                },
+            )
+            fake_dpy = FakeDisplay(root, windows)
+            det = app_desktop.X11FullscreenDetector()
+            det._root = root
+            det._atoms = atoms
+            det._x_is_viewable = 2
+            det._ensure_display = lambda: fake_dpy
+            return det, root
+
+        # 1. Fullscreen window on Monitor 2 only (also verifies root.translate_coords(win, 0, 0))
+        w_fs_mon2 = FakeWindow(
+            10,
+            props={atoms["_NET_WM_STATE"]: [atoms["_NET_WM_STATE_FULLSCREEN"]], atoms["_NET_WM_DESKTOP"]: [0]},
+            x=1920, y=0, w=1920, h=1080,
+        )
+        det, root = make_detector({10: w_fs_mon2})
+        self.assertTrue(det.has_fullscreen_on_monitor(mon2))
+        self.assertFalse(det.has_fullscreen_on_monitor(mon1))
+        self.assertIn((10, 0, 0), root.translate_calls)
+        self.assertEqual(w_fs_mon2.translate_calls, [])
+
+        # 2. Fullscreen on another workspace is ignored; sticky (0xFFFFFFFF) matches
+        w_other_ws = FakeWindow(
+            11,
+            props={atoms["_NET_WM_STATE"]: [atoms["_NET_WM_STATE_FULLSCREEN"]], atoms["_NET_WM_DESKTOP"]: [1]},
+            x=0, y=0, w=1920, h=1080,
+        )
+        det, _ = make_detector({11: w_other_ws}, current_desktop=0)
+        self.assertFalse(det.has_fullscreen_on_monitor(mon1))
+        w_sticky = FakeWindow(
+            12,
+            props={atoms["_NET_WM_STATE"]: [atoms["_NET_WM_STATE_FULLSCREEN"]], atoms["_NET_WM_DESKTOP"]: [0xFFFFFFFF]},
+            x=0, y=0, w=1920, h=1080,
+        )
+        det, _ = make_detector({12: w_sticky}, current_desktop=0)
+        self.assertTrue(det.has_fullscreen_on_monitor(mon1))
+
+        # 3. Minimized/hidden or unmapped windows are ignored
+        w_hidden = FakeWindow(
+            13,
+            props={
+                atoms["_NET_WM_STATE"]: [atoms["_NET_WM_STATE_FULLSCREEN"], atoms["_NET_WM_STATE_HIDDEN"]],
+                atoms["_NET_WM_DESKTOP"]: [0],
+            },
+            x=0, y=0, w=1920, h=1080,
+        )
+        w_unmapped = FakeWindow(
+            14,
+            props={atoms["_NET_WM_STATE"]: [atoms["_NET_WM_STATE_FULLSCREEN"]], atoms["_NET_WM_DESKTOP"]: [0]},
+            map_state=0, x=0, y=0, w=1920, h=1080,
+        )
+        det, _ = make_detector({13: w_hidden, 14: w_unmapped})
+        self.assertFalse(det.has_fullscreen_on_monitor(mon1))
+
+        # 4. Excluded XID (HUD's own window) is ignored
+        det, _ = make_detector({10: w_fs_mon2})
+        self.assertFalse(det.has_fullscreen_on_monitor(mon2, exclude_xids=(10,)))
+
+        # 5. Normal maximized window without _NET_WM_STATE_FULLSCREEN is ignored
+        w_max = FakeWindow(15, props={atoms["_NET_WM_STATE"]: [], atoms["_NET_WM_DESKTOP"]: [0]}, x=0, y=0, w=1920, h=1080)
+        det, _ = make_detector({15: w_max})
+        self.assertFalse(det.has_fullscreen_on_monitor(mon1))
 
 
 class AudioTests(unittest.TestCase):
@@ -890,15 +1050,102 @@ class VADTests(unittest.TestCase):
 
 class HudTests(unittest.TestCase):
     def test_defaults_include_hud_options(self):
+        self.assertEqual(dictado.DEFAULTS["hud_mode"], "active")
         self.assertTrue(dictado.DEFAULTS["hud_enabled"])
         self.assertEqual(dictado.DEFAULTS["hud_position"], "bottom-center")
         self.assertFalse(dictado.DEFAULTS["hud_always_visible"])
+        self.assertTrue(dictado.DEFAULTS["hud_hide_fullscreen"])
         self.assertIsNone(dictado.DEFAULTS["hud_x"])
         self.assertIsNone(dictado.DEFAULTS["hud_y"])
         self.assertEqual(dictado.DEFAULTS["hud_anchor"], "left")
         self.assertIsNone(dictado.DEFAULTS["hud_right_x"])
         self.assertFalse(dictado.DEFAULTS["start_minimized"])
         self.assertIn("custom", app_hud.HUD_POSITIONS)
+
+    def test_hud_mode_default_migration_and_sync(self):
+        self.assertEqual(app_config.HUD_MODES, ("always", "active", "never"))
+        self.assertEqual(app_config.hud_mode(dictado.DEFAULTS), "active")
+        self.assertEqual(app_config.hud_mode({"hud_enabled": False, "hud_always_visible": True}), "never")
+        self.assertEqual(app_config.hud_mode({"hud_enabled": True, "hud_always_visible": True}), "always")
+        self.assertEqual(app_config.hud_mode({"hud_enabled": True, "hud_always_visible": False}), "active")
+
+        cfg = {}
+        self.assertEqual(app_config.set_hud_mode(cfg, "always"), "always")
+        self.assertEqual((cfg["hud_mode"], cfg["hud_enabled"], cfg["hud_always_visible"]), ("always", True, True))
+        self.assertEqual(app_config.set_hud_mode(cfg, "never"), "never")
+        self.assertEqual((cfg["hud_mode"], cfg["hud_enabled"], cfg["hud_always_visible"]), ("never", False, False))
+        self.assertEqual(app_config.set_hud_mode(cfg, "active"), "active")
+        self.assertEqual((cfg["hud_mode"], cfg["hud_enabled"], cfg["hud_always_visible"]), ("active", True, False))
+        self.assertEqual(app_config.set_hud_mode(cfg, "invalid"), "active")
+
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td) / "config"
+            filename = directory / "config.json"
+            directory.mkdir(parents=True)
+            with patch.object(app_config, "CONFIG_DIR", directory), \
+                    patch.object(app_config, "CONFIG_FILE", filename):
+                # Legacy: hud_enabled=False -> hud_mode="never"
+                filename.write_text(json.dumps({"hud_enabled": False, "hud_always_visible": True}), encoding="utf-8")
+                loaded = app_config.load_config()
+                self.assertEqual(loaded["hud_mode"], "never")
+                self.assertFalse(loaded["hud_enabled"])
+                self.assertFalse(loaded["hud_always_visible"])
+
+                # Legacy: hud_always_visible=True -> hud_mode="always"
+                filename.write_text(json.dumps({"hud_enabled": True, "hud_always_visible": True}), encoding="utf-8")
+                loaded = app_config.load_config()
+                self.assertEqual(loaded["hud_mode"], "always")
+                self.assertTrue(loaded["hud_enabled"])
+                self.assertTrue(loaded["hud_always_visible"])
+
+                # Explicit hud_mode overrides stale legacy booleans
+                filename.write_text(
+                    json.dumps({"hud_mode": "active", "hud_enabled": False, "hud_always_visible": True}),
+                    encoding="utf-8",
+                )
+                loaded = app_config.load_config()
+                self.assertEqual(loaded["hud_mode"], "active")
+                self.assertTrue(loaded["hud_enabled"])
+                self.assertFalse(loaded["hud_always_visible"])
+
+    def test_tray_double_click_action_and_next_hud_mode(self):
+        self.assertEqual(dictado.DEFAULTS["tray_double_click_action"], "show")
+        self.assertEqual(
+            app_config.TRAY_DOUBLE_CLICK_ACTIONS,
+            ("show", "toggle", "cycle_hud", "none"),
+        )
+        self.assertEqual(app_config.tray_double_click_action({}), "show")
+        self.assertEqual(
+            app_config.tray_double_click_action({"tray_double_click_action": "toggle"}),
+            "toggle",
+        )
+        self.assertEqual(
+            app_config.tray_double_click_action({"tray_double_click_action": "cycle_hud"}),
+            "cycle_hud",
+        )
+        self.assertEqual(
+            app_config.tray_double_click_action({"tray_double_click_action": "none"}),
+            "none",
+        )
+        self.assertEqual(
+            app_config.tray_double_click_action({"tray_double_click_action": "invalid"}),
+            "show",
+        )
+        self.assertEqual(app_config.next_hud_mode("active"), "always")
+        self.assertEqual(app_config.next_hud_mode("always"), "never")
+        self.assertEqual(app_config.next_hud_mode("never"), "active")
+        self.assertEqual(app_config.next_hud_mode("unknown"), "active")
+
+    def test_close_action_and_minimize_to_tray_config(self):
+        self.assertEqual(dictado.DEFAULTS["close_action"], "tray")
+        self.assertFalse(dictado.DEFAULTS["minimize_to_tray"])
+        self.assertEqual(app_config.CLOSE_ACTIONS, ("tray", "ask", "quit"))
+        self.assertEqual(app_config.close_action({}), "tray")
+        self.assertEqual(app_config.close_action({"close_action": "ask"}), "ask")
+        self.assertEqual(app_config.close_action({"close_action": "quit"}), "quit")
+        self.assertEqual(app_config.close_action({"close_action": "invalid"}), "tray")
+        self.assertFalse(app_config.minimize_to_tray({}))
+        self.assertTrue(app_config.minimize_to_tray({"minimize_to_tray": True}))
 
     def test_format_elapsed(self):
         self.assertEqual(app_hud.format_elapsed(0), "0:00")
@@ -1002,6 +1249,139 @@ class HudTests(unittest.TestCase):
         with patch.object(rec, "_leer_bloque", side_effect=lambda: next(chunks)):
             blocks = list(rec._bloques_del_mic())
         self.assertEqual(len(blocks), 1)
+
+
+class GuiTests(unittest.TestCase):
+    def test_resolve_close_behavior(self):
+        self.assertEqual(
+            app_gui.resolve_close_behavior("tray", has_indicator=True, is_recording=False),
+            "hide",
+        )
+        self.assertEqual(
+            app_gui.resolve_close_behavior("tray", has_indicator=True, is_recording=True),
+            "hide",
+        )
+        self.assertEqual(
+            app_gui.resolve_close_behavior("tray", has_indicator=False, is_recording=False),
+            "ask",
+        )
+        self.assertEqual(
+            app_gui.resolve_close_behavior("ask", has_indicator=True, is_recording=False),
+            "ask",
+        )
+        self.assertEqual(
+            app_gui.resolve_close_behavior("quit", has_indicator=True, is_recording=False),
+            "quit",
+        )
+        self.assertEqual(
+            app_gui.resolve_close_behavior("quit", has_indicator=True, is_recording=True),
+            "ask",
+        )
+
+    def test_should_hide_on_window_state_transitions(self):
+        iconified = 1 << 1
+        withdrawn = 1 << 0
+        # Active transition to ICONIFIED outside grace period -> hide
+        self.assertTrue(
+            app_gui.should_hide_on_window_state(
+                iconified, iconified, iconified, withdrawn,
+                has_indicator=True, visible=True, quitting=False,
+                now=10.0, ignore_until=5.0,
+            )
+        )
+        # Missing changed_mask bit (stale state during restore) -> do not hide
+        self.assertFalse(
+            app_gui.should_hide_on_window_state(
+                0, iconified, iconified, withdrawn,
+                has_indicator=True, visible=True, quitting=False,
+                now=10.0, ignore_until=5.0,
+            )
+        )
+        # De-iconifying -> do not hide
+        self.assertFalse(
+            app_gui.should_hide_on_window_state(
+                iconified, 0, iconified, withdrawn,
+                has_indicator=True, visible=True, quitting=False,
+                now=10.0, ignore_until=5.0,
+            )
+        )
+        # Withdrawn window -> do not hide
+        self.assertFalse(
+            app_gui.should_hide_on_window_state(
+                iconified, iconified | withdrawn, iconified, withdrawn,
+                has_indicator=True, visible=True, quitting=False,
+                now=10.0, ignore_until=5.0,
+            )
+        )
+        # Inside restore grace period -> do not hide
+        self.assertFalse(
+            app_gui.should_hide_on_window_state(
+                iconified, iconified, iconified, withdrawn,
+                has_indicator=True, visible=True, quitting=False,
+                now=4.9, ignore_until=5.0,
+            )
+        )
+        # No tray indicator / already hidden / quitting -> do not hide
+        for kwargs in (
+            dict(has_indicator=False, visible=True, quitting=False),
+            dict(has_indicator=True, visible=False, quitting=False),
+            dict(has_indicator=True, visible=True, quitting=True),
+        ):
+            self.assertFalse(
+                app_gui.should_hide_on_window_state(
+                    iconified, iconified, iconified, withdrawn,
+                    now=10.0, ignore_until=5.0, **kwargs,
+                )
+            )
+
+    def test_format_conversation_text_excludes_system_banners(self):
+        entries = [
+            {"kind": "welcome", "role": "", "text": "Bienvenido"},
+            {"kind": "sys", "role": "", "text": "Nueva conversación"},
+            {"kind": "warn", "role": "", "text": "Aviso"},
+            {"kind": "error", "role": "", "text": "Error"},
+            {"kind": "user", "role": "🎤 Tú", "text": "Hola"},
+            {"kind": "assistant", "role": "✨ DictaSTT", "text": "Hola, ¿en qué te ayudo?"},
+            {"kind": "polish", "role": "✨ Pulido", "text": "   "},
+            {"kind": "ha", "role": "🏠 Home Assistant", "text": "Luz encendida"},
+        ]
+        self.assertEqual(
+            app_chat.format_conversation_text(entries),
+            "🎤 Tú: Hola\n\n✨ DictaSTT: Hola, ¿en qué te ayudo?\n\n🏠 Home Assistant: Luz encendida",
+        )
+        self.assertEqual(app_chat.format_conversation_text([]), "")
+
+    def test_extract_label_selection_variants(self):
+        sample = "Hola mundo"
+        self.assertEqual(app_chat.extract_label_selection(None, sample), "")
+        self.assertEqual(app_chat.extract_label_selection((), sample), "")
+        self.assertEqual(app_chat.extract_label_selection((False, 0, 4), sample), "")
+        self.assertEqual(app_chat.extract_label_selection((True, 0, 4), sample), "Hola")
+        self.assertEqual(app_chat.extract_label_selection((5, 10), sample), "mundo")
+        self.assertEqual(app_chat.extract_label_selection((5, 5), sample), "")
+        self.assertEqual(app_chat.extract_label_selection((-1, 4), sample), "")
+        self.assertEqual(app_chat.extract_label_selection((20, 25), sample), "")
+
+    def test_double_click_tracker_single_double_triple_and_clear(self):
+        tracker = app_gui.DoubleClickTracker(threshold_s=0.35)
+        self.assertFalse(tracker.register_click(1.00))
+        self.assertTrue(tracker.register_click(1.25))
+        # Third rapid click starts a new sequence instead of firing twice
+        self.assertFalse(tracker.register_click(1.30))
+        # Beyond threshold starts a new sequence
+        self.assertFalse(tracker.register_click(1.80))
+        # clear() resets pending click
+        tracker.clear()
+        self.assertFalse(tracker.register_click(1.90))
+
+    def test_gtk_css_providers_parse_cleanly(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+
+        for css_bytes in (app_gui._MAIN_CSS, app_chat._CHAT_CSS):
+            provider = Gtk.CssProvider()
+            provider.load_from_data(css_bytes)
 
 
 if __name__ == "__main__":
