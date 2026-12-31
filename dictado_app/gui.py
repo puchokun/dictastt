@@ -170,6 +170,11 @@ def should_use_xapp_tray(any_monitors, desktop_env=None):
     return bool(tokens & {"x-cinnamon", "cinnamon", "cinnamon2d", "mate", "xfce"})
 
 
+def should_use_vad_for_recording(cfg, *, from_ptt=False):
+    """En manos libres (PTT) la parada la manda soltar la tecla, no el silencio de VAD."""
+    return bool(cfg.get("vad_stop")) and not from_ptt
+
+
 def format_stt_indicator(cfg):
     """Texto breve indicando qué motor y modelo se encargan del STT."""
     if cfg.get("stt_backend", "local") == "openrouter":
@@ -1516,7 +1521,7 @@ def run_gui(cfg, keys):
 
         def _ptt_press(self):
             if self.rec is None and not self.busy:
-                self._start_recording()
+                self._start_recording(from_ptt=True)
             return False
 
         def _ptt_release(self):
@@ -1571,12 +1576,13 @@ def run_gui(cfg, keys):
                 self._stop_recording()
             return False
 
-        def _start_recording(self):
+        def _start_recording(self, from_ptt=False):
             stop_speaking()
             config.ensure_private_dir(config.STATE_DIR)
             # Cada captura usa un temporal nuevo: un fallo no destruye la grabación anterior.
             path = config.STATE_DIR / f".grabacion-{uuid.uuid4().hex}.wav"
-            vad_activo = bool(self.cfg.get("vad_stop"))
+            vad_solicitado = should_use_vad_for_recording(self.cfg, from_ptt=from_ptt)
+            vad_activo = vad_solicitado
             modelo_vad = cargar_silero() if vad_activo else None
             if vad_activo and modelo_vad is None:
                 vad_activo = False
@@ -1606,8 +1612,10 @@ def run_gui(cfg, keys):
             self._set_mic_button(True)
             if vad_activo:
                 self.status.set_text("Escuchando… habla y para solo al callarte (Esc cancela)")
-            elif self.cfg.get("vad_stop"):
+            elif vad_solicitado:
                 self.status.set_text("Grabando… VAD no disponible; pulsa otra vez para terminar")
+            elif from_ptt:
+                self.status.set_text("Grabando (manos libres)… suelta la tecla para transcribir")
             else:
                 self.status.set_text("Grabando… pulsa otra vez para terminar")
             self._set_icon("grabando")
@@ -1618,9 +1626,13 @@ def run_gui(cfg, keys):
                 show_meter=vad_activo,
             )
             self.rec_timer = GLib.timeout_add(200, self._tick)
-            self._feedback("start", "🎤 Grabando",
-                           "Habla y para solo al callarte" if vad_activo
-                           else "Pulsa Ctrl+Alt+D otra vez para parar")
+            self._feedback(
+                "start",
+                "🎤 Grabando",
+                "Habla y para solo al callarte" if vad_activo
+                else ("Suelta la tecla para transcribir" if from_ptt
+                      else "Pulsa Ctrl+Alt+D otra vez para parar"),
+            )
 
         # ---- Silero VAD: avisos desde el hilo de escucha
         def _vad_hablando(self):
