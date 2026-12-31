@@ -77,6 +77,7 @@ _MAIN_CSS = b"""
 """
 
 _main_css_screens = set()
+STOP_TAIL_MS = 300
 
 
 def _ensure_main_css(Gtk, widget):
@@ -146,6 +147,29 @@ def should_hide_on_window_state(
     return bool((changed_mask & iconified_flag) and (new_state & iconified_flag))
 
 
+def should_use_xapp_tray(any_monitors, desktop_env=None):
+    """True si conviene usar XApp.StatusIcon (monitor activo o escritorio XApp nativo).
+
+    Al iniciar sesión en Cinnamon/MATE/XFCE, el autostart puede ejecutarse antes
+    de que el applet xapp-status registre org.x.StatusIconMonitor en D-Bus.
+    Si en ese instante caemos a AyatanaAppIndicator3, este compite con
+    xapp-sn-watcher y deja dos iconos (systray + xapp-status). XApp.StatusIcon
+    gestiona la transición de arranque limpiamente por sí solo.
+    """
+    if any_monitors:
+        return True
+    if desktop_env is None:
+        desktop_env = ":".join(
+            v for v in (
+                os.environ.get("XDG_CURRENT_DESKTOP", ""),
+                os.environ.get("DESKTOP_SESSION", ""),
+            )
+            if v
+        )
+    tokens = {part.strip().lower() for part in str(desktop_env).split(":") if part.strip()}
+    return bool(tokens & {"x-cinnamon", "cinnamon", "cinnamon2d", "mate", "xfce"})
+
+
 def format_stt_indicator(cfg):
     """Texto breve indicando qué motor y modelo se encargan del STT."""
     if cfg.get("stt_backend", "local") == "openrouter":
@@ -182,6 +206,7 @@ def run_gui(cfg, keys):
             self.rec = None
             self.rec_started = 0.0
             self.rec_timer = 0
+            self._stop_tail_timer = 0
             self.busy = False
             self.last_path = None
             self._tray_hint_shown = False
@@ -1078,7 +1103,7 @@ def run_gui(cfg, keys):
             try:
                 gi.require_version("XApp", "1.0")
                 from gi.repository import XApp
-                if XApp.StatusIcon.any_monitors():
+                if should_use_xapp_tray(XApp.StatusIcon.any_monitors()):
                     ind = XApp.StatusIcon()
                     ind.set_name("dictado")
                     self._tray_menu = self._build_tray_menu()
@@ -1236,6 +1261,7 @@ def run_gui(cfg, keys):
             ptt = getattr(self, "_ptt_stop", None)
             if ptt is not None:
                 ptt.set()          # para el vigilante de la tecla
+            self._cancel_stop_tail()
             if self.rec:
                 rec, self.rec = self.rec, None
                 try:
@@ -1334,7 +1360,9 @@ def run_gui(cfg, keys):
 
         def _cancelar_grabacion(self):
             if self.rec is None:
+                self._cancel_stop_tail()
                 return False
+            self._cancel_stop_tail()
             rec, self.rec = self.rec, None
             self._stop_timer()
             self._set_mic_button(False)
@@ -1502,6 +1530,7 @@ def run_gui(cfg, keys):
 
         def _descartar_grabacion(self):
             self._stop_timer()
+            self._cancel_stop_tail()
             rec, self.rec = self.rec, None
             self._set_mic_button(False)
             try:
@@ -1522,6 +1551,14 @@ def run_gui(cfg, keys):
             if self.rec_timer:
                 GLib.source_remove(self.rec_timer)
                 self.rec_timer = 0
+
+        def _cancel_stop_tail(self):
+            if self._stop_tail_timer:
+                try:
+                    GLib.source_remove(self._stop_tail_timer)
+                except Exception:
+                    pass
+                self._stop_tail_timer = 0
 
         def toggle(self, forced_mode=None):
             if self.busy:
@@ -1599,7 +1636,9 @@ def run_gui(cfg, keys):
         def _vad_terminado(self, motivo):
             """El vigilante decidió cortar: recoge el audio y transcribe."""
             if self.rec is None:
+                self._cancel_stop_tail()
                 return False                     # ya se paró o se canceló a mano
+            self._cancel_stop_tail()
             rec, self.rec = self.rec, None
             self._stop_timer()
             self._set_mic_button(False)
@@ -1609,6 +1648,7 @@ def run_gui(cfg, keys):
                 self.status.set_text(f"Sin dictado: {motivo}")
                 self.hud.show_state("cancelled", i18n.t("hud.no_speech"), motivo, auto_hide_ms=1500)
                 return False
+            preserve_recording(audio, self.cfg)
             self._set_icon("transcribiendo")
             self._feedback("stop", "⏹ Grabación terminada", f"{motivo} · transcribiendo…")
             self._process(audio)
@@ -1628,11 +1668,30 @@ def run_gui(cfg, keys):
             self.status.set_text(f"Grabando… {int(elapsed // 60)}:{int(elapsed % 60):02d} · pulsa para terminar (máx {self.cfg['max_record_seconds']} s)")
             self.hud.update_timer(elapsed)
             if elapsed >= float(self.cfg["max_record_seconds"]):
-                self._stop_recording()
+                self._stop_recording(tail_ms=0)
                 return False
             return True
 
-        def _stop_recording(self):
+        def _stop_recording(self, tail_ms=STOP_TAIL_MS):
+            if self.rec is None:
+                self._cancel_stop_tail()
+                return
+            if tail_ms > 0 and not self._quitting:
+                if self._stop_tail_timer:
+                    return
+                self._stop_timer()
+                self._set_mic_button(False)
+                self._stop_tail_timer = GLib.timeout_add(
+                    int(tail_ms), self._finish_stop_recording
+                )
+                return
+            self._cancel_stop_tail()
+            self._finish_stop_recording()
+
+        def _finish_stop_recording(self):
+            self._stop_tail_timer = 0
+            if self.rec is None or self._quitting:
+                return False
             self._stop_timer()
             rec, self.rec = self.rec, None
             self._set_mic_button(False)
@@ -1644,18 +1703,22 @@ def run_gui(cfg, keys):
                 self.status.set_text(f"Error: {e}")
                 self._set_icon("normal")
                 self.hud.show_state("error", i18n.t("hud.error"), str(e)[:80], auto_hide_ms=2600)
-                return
-            if capturado is not None and not isinstance(rec, RecorderVAD):
-                capturado = preserve_recording(capturado, self.cfg)
-                self.last_path = capturado
+                return False
+            if capturado is not None:
+                if not isinstance(rec, RecorderVAD):
+                    capturado = preserve_recording(capturado, self.cfg)
+                    self.last_path = capturado
+                elif len(capturado) > 0:
+                    preserve_recording(capturado, self.cfg)
             self._set_icon("transcribiendo")
             self._feedback("stop", "⏹ Grabación terminada", "Transcribiendo…")
             if capturado is None and isinstance(rec, RecorderVAD):
                 self.status.set_text("No se captó audio")
                 self._set_icon("normal")
                 self.hud.show_state("cancelled", i18n.t("hud.no_speech"), auto_hide_ms=1500)
-                return
+                return False
             self._process(capturado)
+            return False
 
         # ---- procesado
         def _process(self, path):
