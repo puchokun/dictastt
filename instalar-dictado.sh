@@ -16,7 +16,7 @@ command -v espeak-ng >/dev/null || command -v spd-say >/dev/null || echo "   (op
 
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "Faltan paquetes del sistema. Ejecuta:"
-  echo "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-1 ffmpeg pulseaudio-utils espeak-ng python3-venv python3-xlib libnotify-bin xdotool"
+  echo "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 ffmpeg pulseaudio-utils espeak-ng python3-venv python3-xlib libnotify-bin xdotool"
   exit 1
 else
   echo "    GTK3 y grabador de audio: OK"

@@ -62,7 +62,7 @@ automáticamente en el selector **Idioma de la interfaz** (no requiere compilaci
 2. Dependencias del sistema (una vez):
 
 ```bash
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-1 \
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 \
     ffmpeg pulseaudio-utils espeak-ng python3-venv python3-xlib libnotify-bin xdotool
 ```
 
