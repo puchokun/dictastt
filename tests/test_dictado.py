@@ -1498,6 +1498,12 @@ class GuiTests(unittest.TestCase):
         for desktop in ("", "ubuntu:GNOME", "KDE", "Hyprland"):
             self.assertFalse(app_gui.should_use_xapp_tray(False, desktop_env=desktop))
 
+    def test_should_use_vad_for_recording_disables_vad_for_ptt(self):
+        self.assertTrue(app_gui.should_use_vad_for_recording({"vad_stop": True}, from_ptt=False))
+        self.assertFalse(app_gui.should_use_vad_for_recording({"vad_stop": True}, from_ptt=True))
+        self.assertFalse(app_gui.should_use_vad_for_recording({"vad_stop": False}, from_ptt=False))
+        self.assertFalse(app_gui.should_use_vad_for_recording({"vad_stop": False}, from_ptt=True))
+
     def test_gtk_css_providers_parse_cleanly(self):
         import gi
         gi.require_version("Gtk", "3.0")
